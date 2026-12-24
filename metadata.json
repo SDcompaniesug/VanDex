@@ -1,0 +1,6 @@
+{
+  "name": "DexVanguard — Custom Android DEX & Native Method Protector",
+  "description": "From-scratch Android APK protection studio: DEX encryption, ACC_NATIVE method virtualization, runtime dynamic loading, anti-DEX-dumping, anti-repackaging, and anti-Frida NDK source generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
