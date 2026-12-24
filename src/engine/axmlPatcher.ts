@@ -305,14 +305,11 @@ function concatAxmlChunks(chunks: Uint8Array[]): Uint8Array {
  *  1. `<application android:name>` points to `bootstrapClassName` (inserting `name` into
  *     ResourceMap if absent).
  *  2. Removes `android:appComponentFactory` (`0x0101057a`) so AndroidX `CoreComponentFactory`
- *     does not load before the DEX unpacker runs.
- *  3. Registers `<activity android:name="${crashActivityClassName}" android:exported="false" android:process=":vg_crash" />`
- *     inside `<application>` when `crashActivityClassName` is supplied.
+ *     does not instantiate components before the native bootstrap attaches.
  */
 export function patchBinaryAxmlApplication(
   axml: Uint8Array,
-  bootstrapClassName: string,
-  crashActivityClassName?: string
+  bootstrapClassName: string
 ): Uint8Array {
   if (axml.length < 16 || u16le(axml, 0) !== 0x0003) {
     return axml;
@@ -358,14 +355,10 @@ export function patchBinaryAxmlApplication(
 
   if (!hasAppTag) return axml;
 
-  // Determine which android:attr IDs must be mapped in ResMap
+  // Ensure android:name (0x01010003) is present in ResMap
   const requiredAttrs: { id: number; name: string }[] = [
     { id: 0x01010003, name: 'name' },
   ];
-  if (crashActivityClassName) {
-    requiredAttrs.push({ id: 0x01010010, name: 'exported' });
-    requiredAttrs.push({ id: 0x01010011, name: 'process' });
-  }
 
   const insertAt = resMapIds.length;
   const addedResAttrs: { id: number; name: string }[] = [];
@@ -409,9 +402,6 @@ export function patchBinaryAxmlApplication(
   };
 
   const bootstrapStrIdx = allocStr(bootstrapClassName);
-  const crashActStrIdx = crashActivityClassName ? allocStr(crashActivityClassName) : -1;
-  const crashProcStrIdx = crashActivityClassName ? allocStr(':vg_crash') : -1;
-  const activityTagStrIdx = crashActivityClassName ? allocStr('activity') : -1;
 
   // Remap string indices inside style spans if any exist
   let remappedStylesBytes = pool.rawStylesBytes;
@@ -445,11 +435,8 @@ export function patchBinaryAxmlApplication(
     chunks.unshift({ type: 0x0180, bytes: resMapBytes });
   }
 
-  // Remap all XML chunks in tail + track <application> & </application>
+  // Remap all XML chunks in tail + track <application>
   let appStartChunkIdx = -1;
-  let appEndChunkIdx = -1;
-  let appDepth = 0;
-  let hasCrashActivityAlready = false;
 
   for (let i = 0; i < chunks.length; i++) {
     const ch = chunks[i];
@@ -491,28 +478,6 @@ export function patchBinaryAxmlApplication(
       const tag = newStrings[u32le(b, 20)] ?? '';
       if (tag === 'application' && appStartChunkIdx === -1) {
         appStartChunkIdx = i;
-        appDepth = 1;
-      } else if (appStartChunkIdx !== -1 && appEndChunkIdx === -1) {
-        appDepth++;
-        if (tag === 'activity' && crashActivityClassName) {
-          const attrStart = u16le(b, 24);
-          const attrSize = u16le(b, 26);
-          const attrCount = u16le(b, 28);
-          for (let a = 0; a < attrCount; a++) {
-            const aOff = 16 + attrStart + a * attrSize;
-            const aNameIdx = u32le(b, aOff + 4);
-            const rId = aNameIdx < finalResMapIds.length ? finalResMapIds[aNameIdx] : 0;
-            if ((rId === 0x01010003 || newStrings[aNameIdx] === 'name') && b[aOff + 15] === 0x03) {
-              const val = newStrings[u32le(b, aOff + 16)] ?? '';
-              if (val === crashActivityClassName) hasCrashActivityAlready = true;
-            }
-          }
-        }
-      }
-    } else if (ch.type === 0x0103 && b.length >= 24 && appStartChunkIdx !== -1 && appEndChunkIdx === -1) {
-      appDepth--;
-      if (appDepth === 0) {
-        appEndChunkIdx = i;
       }
     }
   }
@@ -573,56 +538,6 @@ export function patchBinaryAxmlApplication(
       wr += attrSize;
     }
     chunks[appStartChunkIdx] = { type: 0x0102, bytes: newAppBuf };
-  }
-
-  // Inject <activity android:name="${crashActivityClassName}" android:exported="false" android:process=":vg_crash" />
-  if (crashActivityClassName && !hasCrashActivityAlready && appEndChunkIdx !== -1) {
-    const startEl = new Uint8Array(36 + 3 * 20);
-    writeU16le(startEl, 0, 0x0102);
-    writeU16le(startEl, 2, 16);
-    writeU32le(startEl, 4, startEl.length);
-    writeU32le(startEl, 8, 0);
-    writeU32le(startEl, 12, 0xffffffff);
-    writeU32le(startEl, 16, 0xffffffff);
-    writeU32le(startEl, 20, activityTagStrIdx);
-    writeU16le(startEl, 24, 20);
-    writeU16le(startEl, 26, 20);
-    writeU16le(startEl, 28, 3);
-    writeU16le(startEl, 30, 0);
-    writeU16le(startEl, 32, 0);
-    writeU16le(startEl, 34, 0);
-
-    const writeAttr = (slot: number, nameIdx: number, raw: number, dataType: number, data: number) => {
-      const off = 36 + slot * 20;
-      writeU32le(startEl, off + 0, androidNsIdx);
-      writeU32le(startEl, off + 4, nameIdx);
-      writeU32le(startEl, off + 8, raw);
-      writeU16le(startEl, off + 12, 8);
-      startEl[off + 14] = 0;
-      startEl[off + 15] = dataType;
-      writeU32le(startEl, off + 16, data);
-    };
-
-    // Attributes strictly sorted by resource ID: name (0x01010003) < exported (0x01010010) < process (0x01010011)
-    writeAttr(0, attrIdxById.get(0x01010003)!, crashActStrIdx, 0x03, crashActStrIdx);
-    writeAttr(1, attrIdxById.get(0x01010010)!, 0xffffffff, 0x12, 0);
-    writeAttr(2, attrIdxById.get(0x01010011)!, crashProcStrIdx, 0x03, crashProcStrIdx);
-
-    const endEl = new Uint8Array(24);
-    writeU16le(endEl, 0, 0x0103);
-    writeU16le(endEl, 2, 16);
-    writeU32le(endEl, 4, 24);
-    writeU32le(endEl, 8, 0);
-    writeU32le(endEl, 12, 0xffffffff);
-    writeU32le(endEl, 16, 0xffffffff);
-    writeU32le(endEl, 20, activityTagStrIdx);
-
-    chunks.splice(
-      appEndChunkIdx,
-      0,
-      { type: 0x0102, bytes: startEl },
-      { type: 0x0103, bytes: endEl }
-    );
   }
 
   const newPoolBytes = rebuildStringPool(pool, newStrings, remappedStylesBytes);

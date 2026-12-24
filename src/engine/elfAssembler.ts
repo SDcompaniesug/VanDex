@@ -364,6 +364,57 @@ export class ElfAssembler {
     }
   }
 
+  private get ip1Reg(): number {
+    if (this.abi === 'arm64-v8a') return 17; // x17 (AAPCS64 IP1, unused by VReg)
+    return 12;
+  }
+
+  private emitArm32AddSubImmChunks(isSub: boolean, dst: number, src: number, immVal: number) {
+    let rem = immVal >>> 0;
+    let curSrc = src;
+    let emitted = false;
+    // Decompose into non-overlapping 8-bit chunks aligned to even bit positions (0, 8, 16, 24).
+    // ARM rotated imm12 encoding: ror_field = (32 - shift) / 2 mod 16.
+    for (const shift of [24, 16, 8, 0]) {
+      const byte = (rem >>> shift) & 0xff;
+      if (byte === 0) continue;
+      const rot = shift === 0 ? 0 : (32 - shift) >>> 1;
+      const base = isSub ? 0xe2400000 : 0xe2800000;
+      this.emitArmWord(base | (curSrc << 16) | (dst << 12) | (rot << 8) | byte);
+      curSrc = dst;
+      emitted = true;
+    }
+    if (!emitted) {
+      this.movPhys(dst, src);
+    }
+  }
+
+  private emitArm64AddSubImm(isSub: boolean, dst: number, src: number, immVal: number) {
+    const u = immVal >>> 0;
+    const base = isSub ? 0xd1000000 : 0x91000000;
+    if (u <= 0xfff) {
+      this.emitArmWord(base | (u << 10) | (src << 5) | dst);
+    } else if (u <= 0xffffff) {
+      const hi = (u >>> 12) & 0xfff;
+      const lo = u & 0xfff;
+      // ADD/SUB immediate with shift=1 (lsl #12) handles up to 16 MB with ZERO temp registers
+      this.emitArmWord(base | 0x00400000 | (hi << 10) | (src << 5) | dst);
+      if (lo !== 0) {
+        this.emitArmWord(base | (lo << 10) | (dst << 5) | dst);
+      }
+    } else {
+      const tmp = dst === this.ipReg ? this.ip1Reg : this.ipReg;
+      this.movImmPhys32(tmp, u);
+      const extOp = isSub ? 0xcb206000 : 0x8b206000;
+      const regOp = isSub ? 0xcb000000 : 0x8b000000;
+      if (src === 31 || dst === 31) {
+        this.emitArmWord(extOp | (tmp << 16) | (src << 5) | dst);
+      } else {
+        this.emitArmWord(regOp | (tmp << 16) | (src << 5) | dst);
+      }
+    }
+  }
+
   private addImmPhys(dst: number, src: number, immVal: number) {
     if (immVal === 0) {
       this.movPhys(dst, src);
@@ -387,25 +438,9 @@ export class ElfAssembler {
         this.emit32(immVal);
       }
     } else if (this.abi === 'arm64-v8a') {
-      if (immVal <= 0xfff) {
-        this.emitArmWord(0x91000000 | (immVal << 10) | (src << 5) | dst);
-      } else {
-        const tmp = dst === this.ipReg ? (dst === 9 ? 10 : 9) : this.ipReg;
-        this.movImmPhys32(tmp, immVal);
-        if (src === 31 || dst === 31) {
-          this.emitArmWord(0x8b206000 | (tmp << 16) | (src << 5) | dst);
-        } else {
-          this.emitArmWord(0x8b000000 | (tmp << 16) | (src << 5) | dst);
-        }
-      }
+      this.emitArm64AddSubImm(false, dst, src, immVal);
     } else {
-      if (immVal <= 0xff) {
-        this.emitArmWord(0xe2800000 | (src << 16) | (dst << 12) | immVal);
-      } else {
-        const tmp = dst === this.ipReg ? 9 : this.ipReg;
-        this.movImmPhys32(tmp, immVal);
-        this.emitArmWord(0xe0800000 | (src << 16) | (dst << 12) | tmp);
-      }
+      this.emitArm32AddSubImmChunks(false, dst, src, immVal);
     }
   }
 
@@ -432,25 +467,9 @@ export class ElfAssembler {
         this.emit32(immVal);
       }
     } else if (this.abi === 'arm64-v8a') {
-      if (immVal <= 0xfff) {
-        this.emitArmWord(0xd1000000 | (immVal << 10) | (src << 5) | dst);
-      } else {
-        const tmp = dst === this.ipReg ? (dst === 9 ? 10 : 9) : this.ipReg;
-        this.movImmPhys32(tmp, immVal);
-        if (src === 31 || dst === 31) {
-          this.emitArmWord(0xcb206000 | (tmp << 16) | (src << 5) | dst);
-        } else {
-          this.emitArmWord(0xcb000000 | (tmp << 16) | (src << 5) | dst);
-        }
-      }
+      this.emitArm64AddSubImm(true, dst, src, immVal);
     } else {
-      if (immVal <= 0xff) {
-        this.emitArmWord(0xe2400000 | (src << 16) | (dst << 12) | immVal);
-      } else {
-        const tmp = dst === this.ipReg ? 9 : this.ipReg;
-        this.movImmPhys32(tmp, immVal);
-        this.emitArmWord(0xe0400000 | (src << 16) | (dst << 12) | tmp);
-      }
+      this.emitArm32AddSubImmChunks(true, dst, src, immVal);
     }
   }
 
@@ -465,7 +484,7 @@ export class ElfAssembler {
       } else if (off >= -256 && off <= 255) {
         this.emitArmWord(0xf8400000 | ((off & 0x1ff) << 12) | (base << 5) | dst);
       } else {
-        const tmp = base === this.ipReg ? 9 : this.ipReg;
+        const tmp = base === this.ipReg ? this.ip1Reg : this.ipReg;
         this.addImmPhys(tmp, base, off);
         this.emitArmWord(0xf9400000 | (tmp << 5) | dst);
       }
@@ -475,7 +494,7 @@ export class ElfAssembler {
         const abs = Math.abs(off);
         this.emitArmWord(0xe5100000 | u | (base << 16) | (dst << 12) | abs);
       } else {
-        const tmp = base === this.ipReg ? 9 : this.ipReg;
+        const tmp = base === this.ipReg ? dst : this.ipReg;
         this.addImmPhys(tmp, base, off);
         this.emitArmWord(0xe5900000 | (tmp << 16) | (dst << 12));
       }
@@ -493,7 +512,7 @@ export class ElfAssembler {
       } else if (off >= -256 && off <= 255) {
         this.emitArmWord(0xf8000000 | ((off & 0x1ff) << 12) | (base << 5) | src);
       } else {
-        const tmp = src === this.ipReg || base === this.ipReg ? 9 : this.ipReg;
+        const tmp = src === this.ipReg || base === this.ipReg ? this.ip1Reg : this.ipReg;
         this.addImmPhys(tmp, base, off);
         this.emitArmWord(0xf9000000 | (tmp << 5) | src);
       }
@@ -503,9 +522,11 @@ export class ElfAssembler {
         const abs = Math.abs(off);
         this.emitArmWord(0xe5000000 | u | (base << 16) | (src << 12) | abs);
       } else {
-        const tmp = src === this.ipReg || base === this.ipReg ? 9 : this.ipReg;
+        const tmp = src === this.ipReg || base === this.ipReg ? 10 : this.ipReg;
+        if (tmp === 10) this.emitArmWord(0xe52da004); // push {r10}
         this.addImmPhys(tmp, base, off);
         this.emitArmWord(0xe5800000 | (tmp << 16) | (src << 12));
+        if (tmp === 10) this.emitArmWord(0xe49da004); // pop {r10}
       }
     }
   }
@@ -521,7 +542,7 @@ export class ElfAssembler {
       } else if (off >= -256 && off <= 255) {
         this.emitArmWord(0xb8400000 | ((off & 0x1ff) << 12) | (base << 5) | dst);
       } else {
-        const tmp = base === this.ipReg ? 9 : this.ipReg;
+        const tmp = base === this.ipReg ? this.ip1Reg : this.ipReg;
         this.addImmPhys(tmp, base, off);
         this.emitArmWord(0xb9400000 | (tmp << 5) | dst);
       }
@@ -541,7 +562,7 @@ export class ElfAssembler {
       } else if (off >= -256 && off <= 255) {
         this.emitArmWord(0xb8000000 | ((off & 0x1ff) << 12) | (base << 5) | src);
       } else {
-        const tmp = src === this.ipReg || base === this.ipReg ? 9 : this.ipReg;
+        const tmp = src === this.ipReg || base === this.ipReg ? this.ip1Reg : this.ipReg;
         this.addImmPhys(tmp, base, off);
         this.emitArmWord(0xb9000000 | (tmp << 5) | src);
       }
@@ -1426,7 +1447,11 @@ export class ElfAssembler {
 
   // --- ELF Linker (produces valid Android Bionic & GNU/Linux shared library .so) ---
 
-  linkSharedObject(libBaseName: string, exportedSymbol = 'JNI_OnLoad'): Uint8Array {
+  linkSharedObject(
+    libBaseName: string,
+    exportedSymbol = 'JNI_OnLoad',
+    neededLibs: string[] = ['libc.so']
+  ): Uint8Array {
     const pageAlign = 0x4000; // 16 KB page alignment (compatible with Android 4K & 16K pages + zipalign)
     const is64 = this.is64;
     const ehdrSize = is64 ? 64 : 52;
@@ -1435,7 +1460,6 @@ export class ElfAssembler {
     const phdrCount = 4; // PT_LOAD (RX), PT_LOAD (RW), PT_DYNAMIC, PT_GNU_STACK
 
     const soName = `lib${libBaseName}.so`;
-    const neededLibs = ['libc.so', 'libandroid.so', 'libz.so'];
 
     // 1. Build .dynstr & .dynsym
     // Index 0: STN_UNDEF
@@ -1523,8 +1547,8 @@ export class ElfAssembler {
     const rwVaddr = rwOff;
     let rwCursor = rwVaddr;
 
-    // .dynamic entries: 3 needed + soname + hash + strtab + symtab + strsz + syment + rela/rel + relasz/sz + relaent/ent + flags + flags_1 + null = 15 entries
-    const dynCount = 15;
+    // .dynamic entries: N needed + soname + hash + strtab + symtab + strsz + syment + rela/rel + relasz/sz + relaent/ent + flags + flags_1 + null
+    const dynCount = neededNameOffs.length + 12;
     const dynEntSize = is64 ? 16 : 8;
     const dynamicVaddr = rwCursor;
     const dynamicBytes = new Uint8Array(dynCount * dynEntSize);
@@ -1607,9 +1631,7 @@ export class ElfAssembler {
     // 7. Fill .dynamic
     const dynView = new DataView(dynamicBytes.buffer);
     const dynList: [number, number][] = [
-      [1, neededNameOffs[0]], // DT_NEEDED libc.so
-      [1, neededNameOffs[1]], // DT_NEEDED libandroid.so
-      [1, neededNameOffs[2]], // DT_NEEDED libz.so
+      ...neededNameOffs.map((off) => [1, off] as [number, number]), // DT_NEEDED
       [14, soNameOff], // DT_SONAME
       [4, hashOff], // DT_HASH
       [5, dynstrOff], // DT_STRTAB

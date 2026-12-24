@@ -1,27 +1,22 @@
-export type CipherMode = 'chacha20-poly1305' | 'aes-256-ctr-hmac' | 'custom-arx-256';
-export type ExecutionStrategy = 'cpp-dalvik-vm' | 'ephemeral-art-restore';
+export type TamperAction = 'exit' | 'sigsegv';
+
+export interface IntegrityEntrySpec {
+  name: string;
+  method: 0 | 8;
+  crc32: number;
+  uncompressedSize: number;
+  compressedSize: number;
+  storedSha256Hex: string;
+}
 
 export interface ProtectionConfig {
   engineName: string;
   nativeLibName: string;
-  vaultAssetName: string;
-  vaultMagic: string; // 4-char ASCII magic e.g. "DVG1"
   packageName: string;
-  originalApplicationClass: string;
-  bootstrapApplicationClass: string;
-  cipherMode: CipherMode;
-  executionStrategy: ExecutionStrategy;
-  encryptSecondaryDex: boolean;
-  stripHeaderMagicInMemory: boolean;
-  useMemfdSealing: boolean;
-  disablePtraceDumpable: boolean;
-  antiRepackagingCertBind: boolean;
-  antiRepackagingDexCrc: boolean;
-  antiFridaSyscallScan: boolean;
-  antiFridaPortProbe: boolean;
-  antiFridaTrampolineCheck: boolean;
-  antiXposedMagiskCheck: boolean;
-  crashOnTamperMode: 'corrupt-kdf-key' | 'sigsegv-trap' | 'silent-exit';
+  enableNativeSignatureVerification: boolean;
+  enableNativeIntegrityVerification: boolean;
+  enablePackageNameVerification: boolean;
+  tamperAction: TamperAction;
 }
 
 export interface DexHeader {
@@ -133,8 +128,8 @@ export interface StrippedMethodRecord {
   registersSize: number;
   insSize: number;
   outsSize: number;
-  vaultRecordOffset: number;
-  vaultCiphertextLength: number;
+  nativeRodataOffset: number;
+  rawCodeItemBytes: Uint8Array;
   nativeJniSymbol: string;
   originalDisassembly: string[];
 }
@@ -143,15 +138,10 @@ export interface ProtectionBuildResult {
   protectedDexName: string;
   originalDexBytes: Uint8Array;
   protectedDexBytes: Uint8Array;
-  shellDexBytes: Uint8Array;
   protectedDexParsed: ParsedDexFile;
-  vaultBytes: Uint8Array;
-  vaultSha256Hex: string;
-  certKeySaltHex: string;
   signingCertSha256Hex: string;
+  integrityEntries: IntegrityEntrySpec[];
   strippedRecords: StrippedMethodRecord[];
-  secondaryDexEncryptedBytes: Uint8Array | null;
-  encryptedDexPayloadsCount: number;
   buildTimestamp: string;
 }
 

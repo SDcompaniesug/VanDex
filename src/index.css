@@ -4,17 +4,55 @@
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: #0C1410;
+  --color-surface: #131E18;
+  --color-soft: #18261F;
+  --color-soft-hover: #1D2F26;
+  --color-selected: #1F352A;
+  --color-line: #22352B;
+  --color-line-strong: #2E4739;
+
+  --color-ink: #EAF2EC;
+  --color-ink-secondary: #9EB5A7;
+  --color-ink-muted: #7F998A;
+
+  --color-accent: #52AD79;
+  --color-accent-hover: #60BB87;
+  --color-accent-ink: #07130C;
+  --color-accent-soft: #1B3326;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    color-scheme: dark;
   }
+
   h1, h2, h3, h4 {
     font-family: var(--font-display);
   }
+
   code, pre, .font-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Subtle dark-green scrollbars */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #24382D;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #304B3C;
   }
 }

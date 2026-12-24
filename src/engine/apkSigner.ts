@@ -37,7 +37,7 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function computeCrc32(data: Uint8Array): number {
+export function computeCrc32(data: Uint8Array): number {
   let crc = 0xffffffff;
   for (let i = 0; i < data.length; i++) {
     crc ^= data[i];
@@ -229,7 +229,7 @@ async function buildPkcs7DetachedSignature(
   return derSeq(derOid(OID_PKCS7_SIGNED_DATA), derTlv(0xa0, signedData));
 }
 
-function extractOriginalStoreEntries(apkBytes?: Uint8Array): Set<string> {
+export function extractOriginalStoreEntries(apkBytes?: Uint8Array): Set<string> {
   const storeSet = new Set<string>(['resources.arsc']);
   if (!apkBytes || apkBytes.length < 22) return storeSet;
 
@@ -295,7 +295,7 @@ function shouldStoreUncompressed(path: string, originalStoreSet: Set<string>): b
   );
 }
 
-interface ZipEntryPrepared {
+export interface PreparedApkEntry {
   name: string;
   nameBytes: Uint8Array;
   rawBytes: Uint8Array;
@@ -303,7 +303,10 @@ interface ZipEntryPrepared {
   method: 0 | 8;
   crc32: number;
   align: number;
+  storedSha256Hex: string;
 }
+
+type ZipEntryPrepared = PreparedApkEntry;
 
 async function deflateRaw(
   data: Uint8Array
@@ -343,9 +346,51 @@ async function deflateRaw(
   };
 }
 
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function prepareApkEntry(
+  name: string,
+  data: Uint8Array,
+  originalStoreSet: Set<string>
+): Promise<PreparedApkEntry> {
+  const store = shouldStoreUncompressed(name, originalStoreSet);
+  const crc = computeCrc32(data);
+  const nameBytes = new TextEncoder().encode(name);
+  if (store) {
+    const storedSha256Hex = toHex(await sha256(data));
+    return {
+      name,
+      nameBytes,
+      rawBytes: data,
+      compressedBytes: data,
+      method: 0,
+      crc32: crc,
+      align: name.toLowerCase().endsWith('.so') ? 16384 : 4,
+      storedSha256Hex,
+    };
+  }
+  const { compressedBytes, method } = await deflateRaw(data);
+  const storedSha256Hex = toHex(await sha256(compressedBytes));
+  return {
+    name,
+    nameBytes,
+    rawBytes: data,
+    compressedBytes,
+    method,
+    crc32: crc,
+    align: method === 0 ? 4 : 1,
+    storedSha256Hex,
+  };
+}
+
 async function buildAlignedZip(
   entries: { name: string; data: Uint8Array }[],
-  originalStoreSet: Set<string>
+  originalStoreSet: Set<string>,
+  prePreparedEntries?: Map<string, PreparedApkEntry>
 ): Promise<{
   entriesRegion: Uint8Array;
   centralDir: Uint8Array;
@@ -354,30 +399,11 @@ async function buildAlignedZip(
 }> {
   const prepared: ZipEntryPrepared[] = [];
   for (const e of entries) {
-    const store = shouldStoreUncompressed(e.name, originalStoreSet);
-    const crc = computeCrc32(e.data);
-    const nameBytes = new TextEncoder().encode(e.name);
-    if (store) {
-      prepared.push({
-        name: e.name,
-        nameBytes,
-        rawBytes: e.data,
-        compressedBytes: e.data,
-        method: 0,
-        crc32: crc,
-        align: e.name.toLowerCase().endsWith('.so') ? 16384 : 4,
-      });
+    const pre = prePreparedEntries?.get(e.name);
+    if (pre && pre.rawBytes.length === e.data.length) {
+      prepared.push(pre);
     } else {
-      const { compressedBytes, method } = await deflateRaw(e.data);
-      prepared.push({
-        name: e.name,
-        nameBytes,
-        rawBytes: e.data,
-        compressedBytes,
-        method,
-        crc32: crc,
-        align: method === 0 ? 4 : 1,
-      });
+      prepared.push(await prepareApkEntry(e.name, e.data, originalStoreSet));
     }
   }
 
@@ -491,7 +517,8 @@ export async function buildSignedAlignedApk(
   apkZip: JSZip,
   signerCommonName = 'DexVanguard',
   originalApkBytes?: Uint8Array,
-  precomputedIdentity?: SigningIdentity
+  precomputedIdentity?: SigningIdentity,
+  prePreparedEntries?: Map<string, PreparedApkEntry>
 ): Promise<Uint8Array> {
   const identity = precomputedIdentity ?? (await generateSigningIdentity(signerCommonName));
   const originalStoreSet = extractOriginalStoreEntries(originalApkBytes);
@@ -537,7 +564,8 @@ export async function buildSignedAlignedApk(
   // 2. Build zipaligned ZIP sections
   const { entriesRegion, centralDir, eocd, cdOffset } = await buildAlignedZip(
     allEntries,
-    originalStoreSet
+    originalStoreSet,
+    prePreparedEntries
   );
 
   // 3. Build APK Signature Scheme v2 Block

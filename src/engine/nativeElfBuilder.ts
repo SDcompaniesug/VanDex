@@ -1,15 +1,26 @@
 import { ElfAbi, ElfAssembler, VReg } from './elfAssembler';
-import { ProtectionConfig, StrippedMethodRecord } from './types';
+import { IntegrityEntrySpec, ProtectionConfig, StrippedMethodRecord } from './types';
 
 export interface NativeBuildInput {
   abi: ElfAbi;
   config: ProtectionConfig;
   expectedCertSha256Hex: string;
   strippedRecords: StrippedMethodRecord[];
+  integrityEntries: IntegrityEntrySpec[];
 }
 
 function alignUp(n: number, align: number): number {
   return (n + align - 1) & ~(align - 1);
+}
+
+function hexToBytes(hex: string, expectedLen: number): Uint8Array {
+  const clean = (hex || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+  const out = new Uint8Array(expectedLen);
+  for (let i = 0; i < expectedLen; i++) {
+    const hi = i * 2 < clean.length ? parseInt(clean.slice(i * 2, i * 2 + 2), 16) : 0;
+    out[i] = Number.isNaN(hi) ? 0 : hi & 0xff;
+  }
+  return out;
 }
 
 const SHA256_K = new Uint32Array([
@@ -28,18 +39,7 @@ const SHA256_IV = new Uint32Array([
   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ]);
 
-const QROUND_TUPLES: [number, number, number, number][] = [
-  [0, 4, 8, 12],
-  [1, 5, 9, 13],
-  [2, 6, 10, 14],
-  [3, 7, 11, 15],
-  [0, 5, 10, 15],
-  [1, 6, 11, 12],
-  [2, 7, 8, 13],
-  [3, 4, 9, 14],
-];
-
-// JNI Invoke / Native Interface Table Indices (universal across Android ART & Oracle/OpenJDK)
+// JNI Invoke / Native Interface Table Indices (Android ART & OpenJDK)
 const JVM_GET_ENV = 6;
 const JNI_VERSION_1_6 = 0x00010006;
 
@@ -52,6 +52,7 @@ const JNI_NEW_OBJECT_A = 30;
 const JNI_GET_OBJECT_CLASS = 31;
 const JNI_GET_METHOD_ID = 33;
 const JNI_CALL_OBJECT_METHOD_A = 36;
+const JNI_CALL_INT_METHOD_A = 51;
 const JNI_CALL_VOID_METHOD_A = 63;
 const JNI_CALL_NONVIRTUAL_VOID_METHOD_A = 93;
 const JNI_GET_FIELD_ID = 94;
@@ -63,246 +64,164 @@ const JNI_CALL_STATIC_VOID_METHOD_A = 143;
 const JNI_NEW_STRING_UTF = 167;
 const JNI_GET_STRING_UTF_CHARS = 169;
 const JNI_RELEASE_STRING_UTF_CHARS = 170;
-const JNI_GET_ARRAY_LENGTH = 171;
-const JNI_NEW_OBJECT_ARRAY = 172;
-const JNI_GET_OBJECT_ARRAY_ELEMENT = 173;
-const JNI_SET_OBJECT_ARRAY_ELEMENT = 174;
 const JNI_REGISTER_NATIVES = 215;
 const JNI_EXCEPTION_CHECK = 228;
 
+const APK_SIG_BLOCK_V2_ID = 0x7109871a;
+const V2_ALG_ECDSA_SHA256 = 0x0201;
+const V2_CHUNK_SIZE = 1048576; // 1 MiB
+const IO_BUF_SIZE = 65536; // 64 KiB
+const MAX_V2_BLOCK_BYTES = 1048576; // 1 MiB cap for v2 block value parsing
+const MAX_CD_BYTES = 16 * 1024 * 1024; // 16 MiB cap for ZIP central directory
+
 /**
- * Compiles a complete, self-contained, multi-ABI Android ELF shared object (`lib<name>.so`)
- * from scratch in pure TypeScript. Zero external NDK/C compiler required.
+ * Compiles a clean, self-contained, multi-ABI Android ELF shared object (`lib<name>.so`)
+ * with ONLY `libc.so` as a dependency:
+ *   1. Protected methods' raw DEX `code_item` payloads embedded directly in `.rodata`
+ *      and bound via `RegisterNatives` (no external vault, no DEX encryption).
+ *   2. Real native APK Signature Scheme v2 verification (X.509 cert SHA-256 + chunked
+ *      v2 content digest consistency).
+ *   3. Real native APK ZIP Central Directory entry integrity verification (CRC32, sizes,
+ *      and streaming SHA-256 over on-disk entry payload bytes).
+ *   4. Package name binding with direct fail (`_exit(1)` or `SIGSEGV`) on tamper.
+ *      No bootstrap `Application` class is required: `JNI_OnLoad` runs enabled
+ *      verification checks via `ActivityThread.currentApplication()` and registers
+ *      embedded methods directly with `RegisterNatives`.
  */
 export function buildNativeShieldElf(input: NativeBuildInput): Uint8Array {
-  const { abi, config, expectedCertSha256Hex, strippedRecords } = input;
+  const { abi, config, expectedCertSha256Hex, strippedRecords, integrityEntries } = input;
   const a = new ElfAssembler(abi);
   const P = a.ptrSize;
-  const is64 = a.is64;
 
   const cleanLib = config.nativeLibName.replace(/[^a-zA-Z0-9_]/g, '') || 'vanguard_core';
-  const magic = (config.vaultMagic || 'DVG1').padEnd(4, 'X').slice(0, 4);
-  const pkgSlash = (config.packageName || 'com.vaultbank.app').replace(/\./g, '/');
-  const bootSlash = config.bootstrapApplicationClass.replace(/\./g, '/');
-  const crashSlash = `${pkgSlash}/VanguardCrashHandler`;
-  const certHex = (expectedCertSha256Hex || '00'.repeat(32)).toLowerCase();
-  const kdfTail = `|${config.engineName}|${magic}|${config.packageName}`;
-  const kdfTailLen = new TextEncoder().encode(kdfTail).length;
+  const pkgName = config.packageName || 'com.vaultbank.app';
 
-  // z_stream ABI offsets
-  const Z_STREAM_SIZE = is64 ? 112 : 56;
-  const Z_NEXT_IN_OFF = 0;
-  const Z_AVAIL_IN_OFF = is64 ? 8 : 4;
-  const Z_NEXT_OUT_OFF = is64 ? 24 : 12;
-  const Z_AVAIL_OUT_OFF = is64 ? 32 : 16;
-
-  // --- 1. Populate .rodata Constants ---
+  // --- 1. .rodata Constants ---
   a.addRodataBytes('sha256_k', new Uint8Array(SHA256_K.buffer), 16);
   a.addRodataBytes('sha256_iv', new Uint8Array(SHA256_IV.buffer), 16);
-  a.addRodataString('s_hex_digits', '0123456789abcdef');
-  a.addRodataString('s_boot_cls', bootSlash);
-  a.addRodataString('s_crash_cls', crashSlash);
-  a.addRodataString('s_orig_app', config.originalApplicationClass || 'android.app.Application');
-  a.addRodataString('s_app_def', 'android.app.Application');
-  a.addRodataString('s_vault_name', config.vaultAssetName || 'vg_bytecode.vault');
-  a.addRodataString('s_magic4', magic);
-  a.addRodataString('s_kdf_tail', kdfTail);
-  a.addRodataString('s_open_cert', 'OPEN_CERT');
-  a.addRodataString('s_expected_cert', certHex);
-  a.addRodataString('s_zlib_ver', '1.2.13');
-  a.addRodataString('s_sig_magic', 'APK Sig Block 42');
-  a.addRodataString('s_cmdline', '/proc/self/cmdline');
-  a.addRodataString('s_vg_crash_proc', ':vg_crash');
-  a.addRodataString('s_crash_log_suffix', '/vg_crash_native.log');
+  a.addRodataBytes('b_expected_cert', hexToBytes(expectedCertSha256Hex, 32), 8);
+  a.addRodataBytes('s_sig_magic', new TextEncoder().encode('APK Sig Block 42'), 8);
 
-  // Crash catcher / diagnostic stage strings
-  a.addRodataString('st_init', 'bootstrap_init');
-  a.addRodataString('st_tamper', 'anti_tamper_audit');
-  a.addRodataString('st_vault', 'vault_open');
-  a.addRodataString('st_dex', 'dex_decrypt_inflate');
-  a.addRodataString('st_cl', 'in_memory_classloader');
-  a.addRodataString('st_reg', 'register_natives');
-  a.addRodataString('st_orig', 'original_app_oncreate');
+  a.addRodataString('s_expected_pkg', pkgName);
 
-  a.addRodataString(
-    'err_no_vault',
-    `=== DexVanguard Native Boot Error ===\nStage: vault_open\nReason: Missing encrypted asset ${config.vaultAssetName || 'vg_bytecode.vault'} in APK assets/.`
-  );
-  a.addRodataString(
-    'err_bad_magic',
-    `=== DexVanguard Native Boot Error ===\nStage: vault_open\nReason: Vault magic mismatch (expected ${magic}).`
-  );
-  a.addRodataString(
-    'err_bad_dex',
-    `=== DexVanguard Native Boot Error ===\nStage: dex_decrypt_inflate\nReason: Decrypted payload is not a valid DEX (APK signature mismatch, tampering, or corrupt vault).`
-  );
-  a.addRodataString(
-    'err_no_im',
-    `=== DexVanguard Native Boot Error ===\nStage: in_memory_classloader\nReason: InMemoryDexClassLoader failed (requires Android 8.0+ / API 26+).`
-  );
-  a.addRodataString(
-    'err_orig_app',
-    `=== DexVanguard Native Boot Error ===\nStage: original_app_oncreate\nReason: Failed to load original Application class ${config.originalApplicationClass || 'android.app.Application'}.`
-  );
-
-  a.addRodataString('sig_hdr', '=== DexVanguard Native Signal Crash ===\nSignal: ');
-  a.addRodataString('sig_11', 'SIGSEGV (11 - Invalid memory access)');
-  a.addRodataString('sig_6', 'SIGABRT (6 - Runtime abort)');
-  a.addRodataString('sig_7', 'SIGBUS (7 - Bus/alignment fault)');
-  a.addRodataString('sig_8', 'SIGFPE (8 - Arithmetic exception)');
-  a.addRodataString('sig_4', 'SIGILL (4 - Illegal instruction)');
-  a.addRodataString('sig_unk', 'FATAL_SIGNAL');
-  a.addRodataString('sig_st', '\nStage: ');
-  a.addRodataString('sig_apk', '\nAPK: ');
-  a.addRodataString('sig_nl', '\n');
-
-  // JNI names / signatures
-  a.addRodataString('j_app_cls', 'android/app/Application');
-  a.addRodataString('j_attach_ctx', 'attachBaseContext');
-  a.addRodataString('j_ctx_v', '(Landroid/content/Context;)V');
+  // JNI class/method/field strings
+  a.addRodataString('j_act_thread_cls', 'android/app/ActivityThread');
+  a.addRodataString('j_curr_app', 'currentApplication');
+  a.addRodataString('j_curr_app_sig', '()Landroid/app/Application;');
   a.addRodataString('j_oncreate', 'onCreate');
-  a.addRodataString('j_v_v', '()V');
   a.addRodataString('j_bundle_v', '(Landroid/os/Bundle;)V');
-  a.addRodataString('j_attach', 'attach');
-  a.addRodataString('j_init', '<init>');
-  a.addRodataString('j_get_assets', 'getAssets');
-  a.addRodataString('j_get_assets_sig', '()Landroid/content/res/AssetManager;');
-  a.addRodataString('j_get_files_dir', 'getFilesDir');
-  a.addRodataString('j_get_files_dir_sig', '()Ljava/io/File;');
-  a.addRodataString('j_get_abs_path', 'getAbsolutePath');
-  a.addRodataString('j_get_cl', 'getClassLoader');
-  a.addRodataString('j_get_cl_sig', '()Ljava/lang/ClassLoader;');
-  a.addRodataString('j_get_base', 'getBaseContext');
-  a.addRodataString('j_get_base_sig', '()Landroid/content/Context;');
-  a.addRodataString('j_get_pkg', 'getPackageName');
-  a.addRodataString('j_get_pkg_sig', '()Ljava/lang/String;');
-  a.addRodataString('j_get_pkg_code', 'getPackageCodePath');
-  a.addRodataString('j_load_cls', 'loadClass');
-  a.addRodataString('j_load_cls_sig', '(Ljava/lang/String;)Ljava/lang/Class;');
-  a.addRodataString('j_bb_cls', 'java/nio/ByteBuffer');
-  a.addRodataString('j_im_cls', 'dalvik/system/InMemoryDexClassLoader');
-  a.addRodataString('j_im_sig', '([Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V');
-  a.addRodataString('j_im_sig1', '(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V');
-  a.addRodataString('j_at_cls', 'android/app/ActivityThread');
-  a.addRodataString('j_cur_at', 'currentActivityThread');
-  a.addRodataString('j_cur_at_sig', '()Landroid/app/ActivityThread;');
-  a.addRodataString('j_mpkgs', 'mPackages');
-  a.addRodataString('j_arraymap', 'Landroid/util/ArrayMap;');
-  a.addRodataString('j_map', 'Ljava/util/Map;');
-  a.addRodataString('j_get', 'get');
-  a.addRodataString('j_get_sig', '(Ljava/lang/Object;)Ljava/lang/Object;');
-  a.addRodataString('j_obj_v', '()Ljava/lang/Object;');
-  a.addRodataString('j_mcl', 'mClassLoader');
-  a.addRodataString('j_cl_sig', 'Ljava/lang/ClassLoader;');
-  a.addRodataString('j_th_cls', 'java/lang/Thread');
-  a.addRodataString('j_cur_th', 'currentThread');
-  a.addRodataString('j_cur_th_sig', '()Ljava/lang/Thread;');
-  a.addRodataString('j_set_ccl', 'setContextClassLoader');
-  a.addRodataString('j_set_ccl_sig', '(Ljava/lang/ClassLoader;)V');
-  a.addRodataString('j_base_cl', 'dalvik/system/BaseDexClassLoader');
-  a.addRodataString('j_path_list', 'pathList');
-  a.addRodataString('j_path_list_sig', 'Ldalvik/system/DexPathList;');
-  a.addRodataString('j_dex_elems', 'dexElements');
-  a.addRodataString('j_dex_elems_sig', '[Ldalvik/system/DexPathList$Element;');
-  a.addRodataString('j_elem_cls', 'dalvik/system/DexPathList$Element');
-  a.addRodataString('j_launch_crash', 'launchCrashUi');
-  a.addRodataString('j_launch_crash_sig', '(Landroid/content/Context;Ljava/lang/String;)V');
-  a.addRodataString('j_set_trace', 'setNativeTrace');
-  a.addRodataString('j_str_v', '(Ljava/lang/String;)V');
-  a.addRodataString('j_install_crash', 'install');
+  a.addRodataString('j_get_str_sig', '()Ljava/lang/String;');
+  a.addRodataString('j_get_pkg_code_path', 'getPackageCodePath');
+  a.addRodataString('j_get_pkg_name', 'getPackageName');
 
-  // Anti-tamper & proc strings
-  a.addRodataString('p_maps', '/proc/self/maps');
-  a.addRodataString('p_status', '/proc/self/status');
-  a.addRodataString('p_tracer', 'TracerPid:');
-  a.addRodataString('p_frida', 'frida');
-  a.addRodataString('p_gum', 'gum-js-loop');
-  a.addRodataString('p_linj', 'linjector');
-  a.addRodataString('p_xposed', 'xposed');
-  a.addRodataString('p_lsposed', 'lsposed');
-  a.addRodataString('p_zygisk', 'zygisk');
-  a.addRodataString('p_riru', 'riru');
-  a.addRodataString('p_dotapk', '.apk');
-  a.addRodataString('p_system', '/system/');
-  a.addRodataString('p_apex', '/apex/');
-  a.addRodataString('p_classes', 'classes');
-  a.addRodataString('p_anondalvik', '[anon:dalvik-dex');
-  a.addRodataString('p_memfd', '/memfd:');
-  a.addRodataString('p_ronly', ' r--');
+  // Pack Integrity Entries as fixed-stride, pointer-free records in .rodata:
+  //   +0: u32 method
+  //   +4: u32 crc32
+  //   +8: u32 rawSize
+  //  +12: u32 compSize
+  //  +16: 32B expectedSha256 (raw bytes)
+  //  +48: u32 nameLen
+  //  +52: null-terminated UTF-8 name
+  const enc = new TextEncoder();
+  const maxNameLen = integrityEntries.reduce(
+    (mx, e) => Math.max(mx, enc.encode(e.name).length),
+    16
+  );
+  const intRecSize = alignUp(52 + maxNameLen + 1, 8);
+  const intTableBytes = new Uint8Array(Math.max(intRecSize, integrityEntries.length * intRecSize));
+  const intTableView = new DataView(intTableBytes.buffer);
+  for (let i = 0; i < integrityEntries.length; i++) {
+    const e = integrityEntries[i];
+    const base = i * intRecSize;
+    const nameBytes = enc.encode(e.name);
+    intTableView.setUint32(base + 0, e.method >>> 0, true);
+    intTableView.setUint32(base + 4, e.crc32 >>> 0, true);
+    intTableView.setUint32(base + 8, e.uncompressedSize >>> 0, true);
+    intTableView.setUint32(base + 12, e.compressedSize >>> 0, true);
+    intTableBytes.set(hexToBytes(e.storedSha256Hex, 32), base + 16);
+    intTableView.setUint32(base + 48, nameBytes.length >>> 0, true);
+    intTableBytes.set(nameBytes, base + 52);
+  }
+  a.addRodataBytes('int_entries', intTableBytes, 8);
 
-  // Stripped methods metadata strings
-  const classGroups = new Map<string, { rec: StrippedMethodRecord; id: number }[]>();
-  strippedRecords.forEach((rec, id) => {
-    a.addRodataString(`m_cls_${id}`, rec.className);
-    a.addRodataString(`m_name_${id}`, rec.methodName);
-    a.addRodataString(`m_sig_${id}`, rec.protoSignature);
-    const arr = classGroups.get(rec.className) ?? [];
-    arr.push({ rec, id });
-    classGroups.set(rec.className, arr);
-  });
+  // Embedded protected method metadata + raw DEX code_item bytes directly in .rodata
+  const activeMethods = strippedRecords;
+  interface MethodMeta {
+    clsLabel: string;
+    nameLabel: string;
+    sigLabel: string;
+    codeLabel: string;
+    isActivityOnCreate: boolean;
+  }
+  const methodMetas: MethodMeta[] = [];
+  for (let i = 0; i < activeMethods.length; i++) {
+    const rec = activeMethods[i];
+    let clsInternal = rec.className;
+    if (clsInternal.startsWith('L') && clsInternal.endsWith(';')) {
+      clsInternal = clsInternal.slice(1, -1);
+    }
+    clsInternal = clsInternal.replace(/\./g, '/');
+    const clsLabel = `mc_cls_${i}`;
+    const nameLabel = `mc_name_${i}`;
+    const sigLabel = `mc_sig_${i}`;
+    const codeLabel = `mc_code_${i}`;
+    a.addRodataString(clsLabel, clsInternal);
+    a.addRodataString(nameLabel, rec.methodName);
+    a.addRodataString(sigLabel, rec.protoSignature);
+    a.addRodataBytes(codeLabel, rec.rawCodeItemBytes, 4);
+    const isActivityOnCreate =
+      rec.methodName === 'onCreate' && rec.protoSignature === '(Landroid/os/Bundle;)V';
+    methodMetas.push({ clsLabel, nameLabel, sigLabel, codeLabel, isActivityOnCreate });
+  }
 
-  // --- 2. Allocate .bss Globals ---
-  a.addBss('g_init_done', 8, 8);
-  a.addBss('g_vault_ptr', 8, 8);
-  a.addBss('g_vault_len', 8, 8);
-  a.addBss('g_derived_key', 32, 16);
-  a.addBss('g_real_app_ref', 8, 8);
-  a.addBss('g_tampered', 8, 8);
-  a.addBss('g_apk_path', 512, 8);
+  // --- 2. .bss Globals ---
   a.addBss('g_jvm', 8, 8);
-  a.addBss('g_app_ctx', 8, 8);
-  a.addBss('g_crash_cls', 8, 8);
-  a.addBss('g_launch_mid', 8, 8);
-  a.addBss('g_set_trace_mid', 8, 8);
-  a.addBss('g_is_crash_proc', 8, 8);
-  a.addBss('g_boot_failed', 8, 8);
-  a.addBss('g_last_stage_ptr', 8, 8);
-  a.addBss('g_crash_log_path', 512, 8);
+  a.addBss('g_apk_path', 512, 8);
 
+  // Local helper emitters
   const emitClearExcIfAny = (envReg: VReg) => {
-    const lOk = a.newLabel('noexc');
+    const lblSkip = a.newLabel('noexc');
     a.callVtable(envReg, JNI_EXCEPTION_CHECK, []);
-    a.cmp32ImmJmp('eq', 'rv', 0, lOk);
+    a.cmp32ImmJmp('eq', 'rv', 0, lblSkip);
     a.callVtable(envReg, JNI_EXCEPTION_CLEAR, []);
-    a.label(lOk);
+    a.label(lblSkip);
   };
 
-  const emitSetStage = (roStageLabel: string) => {
-    a.leaBss('s0', 'g_last_stage_ptr');
-    a.leaData('s1', roStageLabel);
-    a.storePtr('s0', 0, 's1');
+  const emitTamperFail = () => {
+    if (config.tamperAction === 'sigsegv') {
+      a.trapNull();
+    } else {
+      a.callGot('_exit', [1]);
+    }
   };
 
-  // --- 3. Memory & String Utility Functions ---
+  // --- 3. Low-level Utility Functions ---
 
   // fn_zero_mem(ptr, len)
   a.fnBegin('fn_zero_mem', 16);
   a.movImm32('s0', 0);
+  a.movImm32('s1', 0);
   a.label('zm_loop');
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'zm_done');
-  a.store8('a0', 0, 's0');
-  a.addImm('a0', 'a0', 1);
-  a.subImm('a1', 'a1', 1);
+  a.cmpPtrJmp('uge', 's0', 'a1', 'zm_done');
+  a.store8('a0', 's0', 's1');
+  a.addImm('s0', 's0', 1);
   a.jmp('zm_loop');
   a.label('zm_done');
   a.ret();
 
-  // fn_memcpy(dst, src, len) -> returns dst
+  // fn_memcpy(dst, src, len)
   a.fnBegin('fn_memcpy', 16);
-  a.movReg('v0', 'a0');
-  a.label('mc_loop');
-  a.cmpPtrImmJmp('eq', 'a2', 0, 'mc_done');
-  a.load8('s0', 'a1', 0);
-  a.store8('a0', 0, 's0');
-  a.addImm('a0', 'a0', 1);
-  a.addImm('a1', 'a1', 1);
-  a.subImm('a2', 'a2', 1);
-  a.jmp('mc_loop');
-  a.label('mc_done');
-  a.movReg('rv', 'v0');
+  a.movImm32('s0', 0);
+  a.label('mcp_loop');
+  a.cmpPtrJmp('uge', 's0', 'a2', 'mcp_done');
+  a.load8('s1', 'a1', 's0');
+  a.store8('a0', 's0', 's1');
+  a.addImm('s0', 's0', 1);
+  a.jmp('mcp_loop');
+  a.label('mcp_done');
   a.ret();
 
-  // fn_strlen(s) -> length
+  // fn_strlen(s) -> len
   a.fnBegin('fn_strlen', 16);
   a.movImm32('rv', 0);
   a.label('sl_loop');
@@ -313,15 +232,15 @@ export function buildNativeShieldElf(input: NativeBuildInput): Uint8Array {
   a.label('sl_done');
   a.ret();
 
-  // fn_streq(s1, s2) -> 1 if equal, 0 else
+  // fn_streq(a, b) -> 1 eq / 0 ne
   a.fnBegin('fn_streq', 16);
+  a.movImm32('s0', 0);
   a.label('se_loop');
-  a.load8('s0', 'a0', 0);
-  a.load8('s1', 'a1', 0);
-  a.cmp32Jmp('ne', 's0', 's1', 'se_no');
-  a.cmp32ImmJmp('eq', 's0', 0, 'se_yes');
-  a.addImm('a0', 'a0', 1);
-  a.addImm('a1', 'a1', 1);
+  a.load8('a2', 'a0', 's0');
+  a.load8('a3', 'a1', 's0');
+  a.cmp32Jmp('ne', 'a2', 'a3', 'se_no');
+  a.cmp32ImmJmp('eq', 'a2', 0, 'se_yes');
+  a.addImm('s0', 's0', 1);
   a.jmp('se_loop');
   a.label('se_yes');
   a.movImm32('rv', 1);
@@ -330,333 +249,347 @@ export function buildNativeShieldElf(input: NativeBuildInput): Uint8Array {
   a.movImm32('rv', 0);
   a.ret();
 
-  // fn_contains_icase(hay, needle) -> 1 if found, 0 else
-  a.fnBegin('fn_contains_icase', 16);
-  a.movReg('v0', 'a0');
-  a.movReg('v1', 'a1');
-  a.label('ci_outer');
-  a.load8('s0', 'v0', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'ci_no');
-  a.movImm32('v2', 0);
-  a.label('ci_inner');
-  a.load8('s1', 'v1', 'v2');
-  a.cmp32ImmJmp('eq', 's1', 0, 'ci_yes');
-  a.load8('s0', 'v0', 'v2');
-  a.cmp32ImmJmp('eq', 's0', 0, 'ci_no');
-  a.cmp32ImmJmp('lt', 's0', 65, 'ci_lc2');
-  a.cmp32ImmJmp('gt', 's0', 90, 'ci_lc2');
-  a.addImm('s0', 's0', 32);
-  a.label('ci_lc2');
-  a.cmp32ImmJmp('lt', 's1', 65, 'ci_cmp');
-  a.cmp32ImmJmp('gt', 's1', 90, 'ci_cmp');
-  a.addImm('s1', 's1', 32);
-  a.label('ci_cmp');
-  a.cmp32Jmp('ne', 's0', 's1', 'ci_next');
-  a.addImm('v2', 'v2', 1);
-  a.jmp('ci_inner');
-  a.label('ci_next');
-  a.addImm('v0', 'v0', 1);
-  a.jmp('ci_outer');
-  a.label('ci_yes');
+  // fn_memeq_ct(a, b, len) -> 1 equal / 0 unequal (constant-time)
+  a.fnBegin('fn_memeq_ct', 16);
+  a.movImm32('v0', 0); // diff accumulator
+  a.movImm32('s0', 0);
+  a.label('ct_loop');
+  a.cmpPtrJmp('uge', 's0', 'a2', 'ct_done');
+  a.load8('a3', 'a0', 's0');
+  a.load8('s1', 'a1', 's0');
+  a.xor32Reg('a3', 'a3', 's1');
+  a.or32Reg('v0', 'v0', 'a3');
+  a.addImm('s0', 's0', 1);
+  a.jmp('ct_loop');
+  a.label('ct_done');
+  a.cmp32ImmJmp('eq', 'v0', 0, 'ct_yes');
+  a.movImm32('rv', 0);
+  a.ret();
+  a.label('ct_yes');
   a.movImm32('rv', 1);
   a.ret();
-  a.label('ci_no');
+
+  // fn_memcmp_fast(a, b, len) -> 1 equal / 0 unequal
+  a.fnBegin('fn_memcmp_fast', 16);
+  a.movImm32('s0', 0);
+  a.label('mcf_loop');
+  a.cmpPtrJmp('uge', 's0', 'a2', 'mcf_yes');
+  a.load8('a3', 'a0', 's0');
+  a.load8('s1', 'a1', 's0');
+  a.cmp32Jmp('ne', 'a3', 's1', 'mcf_no');
+  a.addImm('s0', 's0', 1);
+  a.jmp('mcf_loop');
+  a.label('mcf_yes');
+  a.movImm32('rv', 1);
+  a.ret();
+  a.label('mcf_no');
   a.movImm32('rv', 0);
   a.ret();
 
-  // fn_find_ptr(hay, needle) -> exact pointer or 0
-  a.fnBegin('fn_find_ptr', 16);
+  // fn_copy_cstr(dst, dstCap, src) -> len
+  a.fnBegin('fn_copy_cstr', 16);
   a.movReg('v0', 'a0');
   a.movReg('v1', 'a1');
-  a.label('fip_outer');
-  a.load8('s0', 'v0', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'fip_no');
-  a.movImm32('v2', 0);
-  a.label('fip_inner');
-  a.load8('s1', 'v1', 'v2');
-  a.cmp32ImmJmp('eq', 's1', 0, 'fip_yes');
-  a.load8('s0', 'v0', 'v2');
-  a.cmp32ImmJmp('eq', 's0', 0, 'fip_no');
-  a.cmp32Jmp('ne', 's0', 's1', 'fip_next');
-  a.addImm('v2', 'v2', 1);
-  a.jmp('fip_inner');
-  a.label('fip_next');
-  a.addImm('v0', 'v0', 1);
-  a.jmp('fip_outer');
-  a.label('fip_yes');
-  a.movReg('rv', 'v0');
+  a.movReg('v2', 'a2');
+  a.movImm32('v3', 0);
+  a.label('cpc_loop');
+  a.addImm('s0', 'v3', 1);
+  a.cmp32Jmp('uge', 's0', 'v1', 'cpc_done');
+  a.load8('s1', 'v2', 'v3');
+  a.cmp32ImmJmp('eq', 's1', 0, 'cpc_done');
+  a.store8('v0', 'v3', 's1');
+  a.addImm('v3', 'v3', 1);
+  a.jmp('cpc_loop');
+  a.label('cpc_done');
+  a.movImm32('s1', 0);
+  a.store8('v0', 'v3', 's1');
+  a.movReg('rv', 'v3');
   a.ret();
-  a.label('fip_no');
+
+  // fn_read_exact(fd, buf, len) -> 1 ok / 0 fail
+  a.fnBegin('fn_read_exact', 16);
+  a.movReg('v0', 'a0'); // fd
+  a.movReg('v1', 'a1'); // buf
+  a.movReg('v2', 'a2'); // remaining
+  a.label('re_loop');
+  a.cmp32ImmJmp('eq', 'v2', 0, 're_ok');
+  a.callGot('read', ['v0', 'v1', 'v2']);
+  a.cmpPtrImmJmp('le', 'rv', 0, 're_fail');
+  a.addReg('v1', 'v1', 'rv');
+  a.subReg('v2', 'v2', 'rv');
+  a.jmp('re_loop');
+  a.label('re_ok');
+  a.movImm32('rv', 1);
+  a.ret();
+  a.label('re_fail');
   a.movImm32('rv', 0);
   a.ret();
 
-  // --- 4. FIPS 180-4 SHA-256: fn_sha256(data, len, out32) ---
-  a.fnBegin('fn_sha256', 448);
-  a.storeFramePtr(384, 'a0');
-  a.storeFramePtr(392, 'a1');
-  a.storeFramePtr(400, 'a2');
+  // --- 4. Streaming FIPS 180-4 SHA-256 ---
+  // SHA256_CTX layout (112 bytes):
+  //   +0..31:  uint32_t h[8]
+  //   +32:     uint32_t total_lo
+  //   +36:     uint32_t total_hi
+  //   +40:     uint32_t buf_len
+  //   +44..107: uint8_t buf[64]
 
-  a.frameAddr('a0', 0);
+  // fn_sha256_init(ctx)
+  a.fnBegin('fn_sha256_init', 16);
+  a.movReg('v0', 'a0');
+  a.movImm32('a1', 112);
+  a.callLocal('fn_zero_mem', ['v0', 'a1']);
   a.leaData('a1', 'sha256_iv');
   a.movImm32('a2', 32);
-  a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
+  a.callLocal('fn_memcpy', ['v0', 'a1', 'a2']);
+  a.ret();
 
-  a.movImm32('v3', 0);
-  a.movImm32('v4', 0);
+  // fn_sha256_transform(ctx, block64)
+  // Frame: 0..255 w[64], 256..287 state[8] (a..h), 288 ctx, 296 block, 304 t1, 308 t2
+  a.fnBegin('fn_sha256_transform', 320);
+  a.storeFramePtr(288, 'a0');
+  a.storeFramePtr(296, 'a1');
+  a.frameAddr('v0', 0); // w[]
+  a.movReg('v1', 'a1'); // block64
 
-  a.label('sha_chunk_loop');
-  a.frameAddr('a0', 288);
-  a.movImm32('a1', 64);
-  a.callLocal('fn_zero_mem', ['a0', 'a1']);
+  // Load 16 big-endian words into w[0..15]
+  a.movImm32('v2', 0);
+  a.label('sh_ld');
+  a.cmp32ImmJmp('uge', 'v2', 16, 'sh_exp_init');
+  a.shl32Imm('s0', 'v2', 2);
+  a.load8('a0', 'v1', 's0'); a.shl32Imm('a0', 'a0', 24);
+  a.addImm('s1', 's0', 1); a.load8('a1', 'v1', 's1'); a.shl32Imm('a1', 'a1', 16); a.or32Reg('a0', 'a0', 'a1');
+  a.addImm('s1', 's0', 2); a.load8('a1', 'v1', 's1'); a.shl32Imm('a1', 'a1', 8); a.or32Reg('a0', 'a0', 'a1');
+  a.addImm('s1', 's0', 3); a.load8('a1', 'v1', 's1'); a.or32Reg('a0', 'a0', 'a1');
+  a.store32('v0', 's0', 'a0');
+  a.addImm('v2', 'v2', 1);
+  a.jmp('sh_ld');
 
-  a.loadFramePtr('v0', 392);
-  a.subReg('v1', 'v0', 'v3');
-  a.cmpPtrImmJmp('ult', 'v1', 64, 'sha_partial');
+  // Message schedule w[16..63]
+  a.label('sh_exp_init');
+  a.movImm32('v2', 16);
+  a.label('sh_exp');
+  a.cmp32ImmJmp('uge', 'v2', 64, 'sh_cp_state');
+  // s0 = ror(w[i-15],7) ^ ror(w[i-15],18) ^ (w[i-15]>>3)
+  a.subImm('s0', 'v2', 15); a.shl32Imm('s0', 's0', 2); a.load32('v3', 'v0', 's0');
+  a.ror32Imm('a0', 'v3', 7);
+  a.ror32Imm('a1', 'v3', 18); a.xor32Reg('a0', 'a0', 'a1');
+  a.shr32Imm('a1', 'v3', 3);  a.xor32Reg('a0', 'a0', 'a1');
+  // s1 = ror(w[i-2],17) ^ ror(w[i-2],19) ^ (w[i-2]>>10)
+  a.subImm('s0', 'v2', 2); a.shl32Imm('s0', 's0', 2); a.load32('v4', 'v0', 's0');
+  a.ror32Imm('a1', 'v4', 17);
+  a.ror32Imm('a2', 'v4', 19); a.xor32Reg('a1', 'a1', 'a2');
+  a.shr32Imm('a2', 'v4', 10); a.xor32Reg('a1', 'a1', 'a2');
+  // w[i] = w[i-16] + s0 + w[i-7] + s1
+  a.add32Reg('a0', 'a0', 'a1');
+  a.subImm('s0', 'v2', 16); a.shl32Imm('s0', 's0', 2); a.load32('a1', 'v0', 's0');
+  a.add32Reg('a0', 'a0', 'a1');
+  a.subImm('s0', 'v2', 7); a.shl32Imm('s0', 's0', 2); a.load32('a1', 'v0', 's0');
+  a.add32Reg('a0', 'a0', 'a1');
+  a.shl32Imm('s0', 'v2', 2); a.store32('v0', 's0', 'a0');
+  a.addImm('v2', 'v2', 1);
+  a.jmp('sh_exp');
 
-  a.frameAddr('a0', 288);
-  a.loadFramePtr('a1', 384);
-  a.addReg('a1', 'a1', 'v3');
-  a.movImm32('a2', 64);
-  a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
-  a.addImm('v3', 'v3', 64);
-  a.jmp('sha_compress');
-
-  a.label('sha_partial');
-  a.cmpPtrImmJmp('eq', 'v1', 0, 'sha_after_copy');
-  a.frameAddr('a0', 288);
-  a.loadFramePtr('a1', 384);
-  a.addReg('a1', 'a1', 'v3');
-  a.movReg('a2', 'v1');
-  a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
-  a.addReg('v3', 'v3', 'v1');
-
-  a.label('sha_after_copy');
-  a.and32Imm('s0', 'v4', 1);
-  a.cmp32ImmJmp('ne', 's0', 0, 'sha_put_len');
-  a.frameAddr('s0', 288);
-  a.movImm32('s1', 0x80);
-  a.store8('s0', 'v1', 's1');
-  a.movImm32('s1', 1);
-  a.or32Reg('v4', 'v4', 's1');
-  a.cmpPtrImmJmp('ugt', 'v1', 55, 'sha_compress');
-
-  a.label('sha_put_len');
-  a.loadFramePtr('s0', 392);
-  a.shr32Imm('s1', 's0', 29);
-  a.shl32Imm('s0', 's0', 3);
-  a.frameAddr('a0', 344);
-  a.shr32Imm('a1', 's1', 24); a.store8('a0', 0, 'a1');
-  a.shr32Imm('a1', 's1', 16); a.store8('a0', 1, 'a1');
-  a.shr32Imm('a1', 's1', 8);  a.store8('a0', 2, 'a1');
-  a.store8('a0', 3, 's1');
-  a.shr32Imm('a1', 's0', 24); a.store8('a0', 4, 'a1');
-  a.shr32Imm('a1', 's0', 16); a.store8('a0', 5, 'a1');
-  a.shr32Imm('a1', 's0', 8);  a.store8('a0', 6, 'a1');
-  a.store8('a0', 7, 's0');
-  a.movImm32('s1', 3);
-  a.or32Reg('v4', 'v4', 's1');
-
-  a.label('sha_compress');
-  a.movImm32('v0', 0);
-  a.label('sha_w0');
-  a.frameAddr('s0', 288);
-  a.shl32Imm('s1', 'v0', 2);
-  a.addReg('s0', 's0', 's1');
-  a.load8('a0', 's0', 0); a.shl32Imm('a0', 'a0', 24);
-  a.load8('a1', 's0', 1); a.shl32Imm('a1', 'a1', 16); a.or32Reg('a0', 'a0', 'a1');
-  a.load8('a1', 's0', 2); a.shl32Imm('a1', 'a1', 8);  a.or32Reg('a0', 'a0', 'a1');
-  a.load8('a1', 's0', 3); a.or32Reg('a0', 'a0', 'a1');
-  a.frameAddr('s0', 32);
-  a.store32('s0', 's1', 'a0');
-  a.addImm('v0', 'v0', 1);
-  a.cmp32ImmJmp('lt', 'v0', 16, 'sha_w0');
-
-  a.label('sha_w1');
-  a.frameAddr('s0', 32);
-  a.subImm('s1', 'v0', 15); a.shl32Imm('s1', 's1', 2);
-  a.load32('a0', 's0', 's1');
-  a.ror32Imm('a1', 'a0', 7);
-  a.ror32Imm('a2', 'a0', 18); a.xor32Reg('a1', 'a1', 'a2');
-  a.shr32Imm('a2', 'a0', 3);  a.xor32Reg('a1', 'a1', 'a2');
-  a.subImm('s1', 'v0', 2); a.shl32Imm('s1', 's1', 2);
-  a.load32('a0', 's0', 's1');
-  a.ror32Imm('a2', 'a0', 17);
-  a.ror32Imm('a3', 'a0', 19); a.xor32Reg('a2', 'a2', 'a3');
-  a.shr32Imm('a3', 'a0', 10); a.xor32Reg('a2', 'a2', 'a3');
-  a.add32Reg('a1', 'a1', 'a2');
-  a.subImm('s1', 'v0', 16); a.shl32Imm('s1', 's1', 2); a.load32('a0', 's0', 's1');
-  a.add32Reg('a1', 'a1', 'a0');
-  a.subImm('s1', 'v0', 7);  a.shl32Imm('s1', 's1', 2); a.load32('a0', 's0', 's1');
-  a.add32Reg('a1', 'a1', 'a0');
-  a.shl32Imm('s1', 'v0', 2);
-  a.store32('s0', 's1', 'a1');
-  a.addImm('v0', 'v0', 1);
-  a.cmp32ImmJmp('lt', 'v0', 64, 'sha_w1');
-
-  a.frameAddr('a0', 352);
-  a.frameAddr('a1', 0);
+  // Copy ctx->h[0..7] -> frame state[0..7] (at 256..287)
+  a.label('sh_cp_state');
+  a.loadFramePtr('a1', 288);
+  a.frameAddr('a0', 256);
   a.movImm32('a2', 32);
   a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
 
-  a.movImm32('v0', 0);
-  a.label('sha_rounds');
-  a.frameAddr('v1', 352);
-  a.load32('a0', 'v1', 16);
-  a.ror32Imm('a1', 'a0', 6);
-  a.ror32Imm('a2', 'a0', 11); a.xor32Reg('a1', 'a1', 'a2');
-  a.ror32Imm('a2', 'a0', 25); a.xor32Reg('a1', 'a1', 'a2');
-  a.load32('a2', 'v1', 20); a.and32Reg('a2', 'a2', 'a0');
-  a.not32('a3', 'a0'); a.load32('s0', 'v1', 24); a.and32Reg('a3', 'a3', 's0');
-  a.xor32Reg('a2', 'a2', 'a3');
-  a.load32('v2', 'v1', 28);
-  a.add32Reg('v2', 'v2', 'a1');
-  a.add32Reg('v2', 'v2', 'a2');
-  a.shl32Imm('s1', 'v0', 2);
-  a.leaData('s0', 'sha256_k'); a.load32('a0', 's0', 's1'); a.add32Reg('v2', 'v2', 'a0');
-  a.frameAddr('s0', 32);       a.load32('a0', 's0', 's1'); a.add32Reg('v2', 'v2', 'a0');
-  a.load32('a0', 'v1', 0);
-  a.ror32Imm('a1', 'a0', 2);
-  a.ror32Imm('a2', 'a0', 13); a.xor32Reg('a1', 'a1', 'a2');
-  a.ror32Imm('a2', 'a0', 22); a.xor32Reg('a1', 'a1', 'a2');
-  a.load32('a2', 'v1', 4);
-  a.load32('a3', 'v1', 8);
-  a.and32Reg('s0', 'a0', 'a2');
-  a.and32Reg('s1', 'a0', 'a3'); a.xor32Reg('s0', 's0', 's1');
-  a.and32Reg('s1', 'a2', 'a3'); a.xor32Reg('s0', 's0', 's1');
-  a.add32Reg('a1', 'a1', 's0');
+  // 64 compression rounds
+  a.frameAddr('v1', 256); // state[0..7]: a=0, b=4, c=8, d=12, e=16, f=20, g=24, h=28
+  a.leaData('v4', 'sha256_k');
+  a.movImm32('v2', 0);
+  a.label('sh_rnd');
+  a.cmp32ImmJmp('uge', 'v2', 64, 'sh_add_back');
+
+  // S1 = ror(e,6) ^ ror(e,11) ^ ror(e,25)
+  a.load32('v3', 'v1', 16); // e
+  a.ror32Imm('a0', 'v3', 6);
+  a.ror32Imm('a1', 'v3', 11); a.xor32Reg('a0', 'a0', 'a1');
+  a.ror32Imm('a1', 'v3', 25); a.xor32Reg('a0', 'a0', 'a1');
+  // ch = (e & f) ^ ((~e) & g)
+  a.load32('a1', 'v1', 20); // f
+  a.and32Reg('a1', 'v3', 'a1');
+  a.not32('a2', 'v3');
+  a.load32('a3', 'v1', 24); // g
+  a.and32Reg('a2', 'a2', 'a3');
+  a.xor32Reg('a1', 'a1', 'a2');
+  // t1 = h + S1 + ch + k[i] + w[i]
+  a.add32Reg('a0', 'a0', 'a1');
+  a.load32('a1', 'v1', 28); // h
+  a.add32Reg('a0', 'a0', 'a1');
+  a.shl32Imm('s0', 'v2', 2);
+  a.load32('a1', 'v4', 's0'); // k[i]
+  a.add32Reg('a0', 'a0', 'a1');
+  a.load32('a1', 'v0', 's0'); // w[i]
+  a.add32Reg('a0', 'a0', 'a1');
+  a.storeFrame32(304, 'a0'); // t1
+
+  // S0 = ror(a,2) ^ ror(a,13) ^ ror(a,22)
+  a.load32('v3', 'v1', 0); // a
+  a.ror32Imm('a0', 'v3', 2);
+  a.ror32Imm('a1', 'v3', 13); a.xor32Reg('a0', 'a0', 'a1');
+  a.ror32Imm('a1', 'v3', 22); a.xor32Reg('a0', 'a0', 'a1');
+  // maj = (a & b) ^ (a & c) ^ (b & c)
+  a.load32('a1', 'v1', 4); // b
+  a.load32('a2', 'v1', 8); // c
+  a.and32Reg('s0', 'v3', 'a1');
+  a.and32Reg('s1', 'v3', 'a2'); a.xor32Reg('s0', 's0', 's1');
+  a.and32Reg('s1', 'a1', 'a2'); a.xor32Reg('s0', 's0', 's1');
+  // t2 = S0 + maj
+  a.add32Reg('a0', 'a0', 's0');
+  a.storeFrame32(308, 'a0'); // t2
+
+  // h=g, g=f, f=e, e=d+t1, d=c, c=b, b=a, a=t1+t2
   a.load32('s0', 'v1', 24); a.store32('v1', 28, 's0');
   a.load32('s0', 'v1', 20); a.store32('v1', 24, 's0');
   a.load32('s0', 'v1', 16); a.store32('v1', 20, 's0');
-  a.load32('s0', 'v1', 12); a.add32Reg('s0', 's0', 'v2'); a.store32('v1', 16, 's0');
+  a.load32('s0', 'v1', 12); a.loadFrame32('s1', 304); a.add32Reg('s0', 's0', 's1'); a.store32('v1', 16, 's0');
   a.load32('s0', 'v1', 8);  a.store32('v1', 12, 's0');
   a.load32('s0', 'v1', 4);  a.store32('v1', 8, 's0');
   a.load32('s0', 'v1', 0);  a.store32('v1', 4, 's0');
-  a.add32Reg('s0', 'v2', 'a1'); a.store32('v1', 0, 's0');
-  a.addImm('v0', 'v0', 1);
-  a.cmp32ImmJmp('lt', 'v0', 64, 'sha_rounds');
+  a.loadFrame32('s0', 304); a.loadFrame32('s1', 308); a.add32Reg('s0', 's0', 's1'); a.store32('v1', 0, 's0');
 
-  a.movImm32('v0', 0);
-  a.frameAddr('a0', 0);
-  a.frameAddr('a1', 352);
-  a.label('sha_addh');
-  a.load32('s0', 'a0', 'v0');
-  a.load32('s1', 'a1', 'v0');
-  a.add32Reg('s0', 's0', 's1');
-  a.store32('a0', 'v0', 's0');
-  a.addImm('v0', 'v0', 4);
-  a.cmp32ImmJmp('lt', 'v0', 32, 'sha_addh');
+  a.addImm('v2', 'v2', 1);
+  a.jmp('sh_rnd');
 
-  a.and32Imm('s0', 'v4', 2);
-  a.cmp32ImmJmp('eq', 's0', 0, 'sha_chunk_loop');
-
-  a.loadFramePtr('a0', 400);
-  a.frameAddr('a1', 0);
-  a.movImm32('v0', 0);
-  a.label('sha_out');
-  a.load32('s0', 'a1', 'v0');
-  a.shr32Imm('s1', 's0', 24); a.store8('a0', 0, 's1');
-  a.shr32Imm('s1', 's0', 16); a.store8('a0', 1, 's1');
-  a.shr32Imm('s1', 's0', 8);  a.store8('a0', 2, 's1');
-  a.store8('a0', 3, 's0');
-  a.addImm('a0', 'a0', 4);
-  a.addImm('v0', 'v0', 4);
-  a.cmp32ImmJmp('lt', 'v0', 32, 'sha_out');
+  // ctx->h[i] += state[i]
+  a.label('sh_add_back');
+  a.loadFramePtr('v0', 288);
+  a.movImm32('v2', 0);
+  a.label('sh_ab_loop');
+  a.cmp32ImmJmp('uge', 'v2', 8, 'sh_done');
+  a.shl32Imm('s0', 'v2', 2);
+  a.load32('a0', 'v0', 's0');
+  a.load32('a1', 'v1', 's0');
+  a.add32Reg('a0', 'a0', 'a1');
+  a.store32('v0', 's0', 'a0');
+  a.addImm('v2', 'v2', 1);
+  a.jmp('sh_ab_loop');
+  a.label('sh_done');
   a.ret();
 
-  // --- 5. ARX-256 XOR Stream: fn_arx256_xor(inPtr, outPtr, len, nonce16Ptr) ---
-  a.fnBegin('fn_arx256_xor', 256);
-  a.storeFramePtr(192, 'a0');
-  a.storeFramePtr(200, 'a1');
-  a.storeFramePtr(208, 'a2');
-  a.storeFramePtr(216, 'a3');
-  a.movImm32('v0', 0);
-  a.movImm32('v1', 0);
+  // fn_sha256_update(ctx, data, len)
+  a.fnBegin('fn_sha256_update', 16);
+  a.movReg('v0', 'a0'); // ctx
+  a.movReg('v1', 'a1'); // data
+  a.movReg('v2', 'a2'); // len
+  // total_lo += len (carry into total_hi)
+  a.load32('s0', 'v0', 32);
+  a.add32Reg('s1', 's0', 'v2');
+  a.store32('v0', 32, 's1');
+  a.cmp32Jmp('uge', 's1', 's0', 'su_loop');
+  a.load32('s0', 'v0', 36);
+  a.addImm('s0', 's0', 1);
+  a.store32('v0', 36, 's0');
 
-  a.label('arx_blk_loop');
-  a.loadFramePtr('s0', 208);
-  a.cmpPtrJmp('uge', 'v0', 's0', 'arx_done');
+  a.label('su_loop');
+  a.cmp32ImmJmp('eq', 'v2', 0, 'su_done');
+  a.load32('v3', 'v0', 40); // buf_len
+  // Fast path: full 64B blocks when buf_len == 0
+  a.cmp32ImmJmp('ne', 'v3', 0, 'su_copy');
+  a.cmp32ImmJmp('ult', 'v2', 64, 'su_copy');
+  a.callLocal('fn_sha256_transform', ['v0', 'v1']);
+  a.addImm('v1', 'v1', 64);
+  a.subImm('v2', 'v2', 64);
+  a.jmp('su_loop');
 
-  a.frameAddr('v2', 0);
-  a.movImm32('s0', 0x44455856); a.store32('v2', 0, 's0');
-  a.movImm32('s0', 0x414e4755); a.store32('v2', 4, 's0');
-  a.movImm32('s0', 0x41524431); a.store32('v2', 8, 's0');
-  a.movImm32('s0', 0x53414645); a.store32('v2', 12, 's0');
+  a.label('su_copy');
+  a.movImm32('v4', 64);
+  a.subReg('v4', 'v4', 'v3'); // space left in buf
+  a.cmp32Jmp('ule', 'v4', 'v2', 'su_cp_go');
+  a.movReg('v4', 'v2');
+  a.label('su_cp_go');
+  a.addImm('a0', 'v0', 44);
+  a.addReg('a0', 'a0', 'v3');
+  a.callLocal('fn_memcpy', ['a0', 'v1', 'v4']);
+  a.addReg('v1', 'v1', 'v4');
+  a.subReg('v2', 'v2', 'v4');
+  a.add32Reg('v3', 'v3', 'v4');
+  a.store32('v0', 40, 'v3');
+  a.cmp32ImmJmp('lt', 'v3', 64, 'su_loop');
+  a.addImm('a1', 'v0', 44);
+  a.callLocal('fn_sha256_transform', ['v0', 'a1']);
+  a.movImm32('s0', 0);
+  a.store32('v0', 40, 's0');
+  a.jmp('su_loop');
+  a.label('su_done');
+  a.ret();
 
-  a.frameAddr('a0', 16);
-  a.leaBss('a1', 'g_derived_key');
-  a.movImm32('a2', 32);
-  a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
-
-  a.store32('v2', 48, 'v1');
-  a.addImm('v1', 'v1', 1);
-
-  a.loadFramePtr('v3', 216);
-  a.load32('s0', 'v3', 0);  a.store32('v2', 52, 's0');
-  a.load32('s0', 'v3', 4);  a.store32('v2', 56, 's0');
-  a.load32('s0', 'v3', 8);  a.load32('s1', 'v3', 12); a.xor32Reg('s0', 's0', 's1');
-  a.store32('v2', 60, 's0');
-
-  a.frameAddr('a0', 64);
-  a.movReg('a1', 'v2');
-  a.movImm32('a2', 64);
-  a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
-
-  a.movImm32('v3', 0);
-  a.frameAddr('v4', 64);
-  a.label('arx_round');
-  for (const [qa, qb, qc, qd] of QROUND_TUPLES) {
-    const oa = qa * 4, ob = qb * 4, oc = qc * 4, od = qd * 4;
-    a.load32('s0', 'v4', oa); a.load32('s1', 'v4', ob); a.add32Reg('s0', 's0', 's1'); a.store32('v4', oa, 's0');
-    a.load32('a0', 'v4', od); a.xor32Reg('a0', 'a0', 's0'); a.ror32Imm('a0', 'a0', 32 - 16); a.store32('v4', od, 'a0');
-    a.load32('s0', 'v4', oc); a.add32Reg('s0', 's0', 'a0'); a.store32('v4', oc, 's0');
-    a.load32('s1', 'v4', ob); a.xor32Reg('s1', 's1', 's0'); a.ror32Imm('s1', 's1', 32 - 12); a.store32('v4', ob, 's1');
-    a.load32('s0', 'v4', oa); a.add32Reg('s0', 's0', 's1'); a.store32('v4', oa, 's0');
-    a.load32('a0', 'v4', od); a.xor32Reg('a0', 'a0', 's0'); a.ror32Imm('a0', 'a0', 32 - 8); a.store32('v4', od, 'a0');
-    a.load32('s0', 'v4', oc); a.add32Reg('s0', 's0', 'a0'); a.store32('v4', oc, 's0');
-    a.load32('s1', 'v4', ob); a.xor32Reg('s1', 's1', 's0'); a.ror32Imm('s1', 's1', 32 - 7); a.store32('v4', ob, 's1');
-  }
+  // fn_sha256_final(ctx, out32)
+  a.fnBegin('fn_sha256_final', 16);
+  a.movReg('v0', 'a0'); // ctx
+  a.movReg('v1', 'a1'); // out32
+  a.addImm('v2', 'v0', 44); // buf
+  a.load32('v3', 'v0', 40); // buf_len
+  a.movImm32('s0', 0x80);
+  a.store8('v2', 'v3', 's0');
   a.addImm('v3', 'v3', 1);
-  a.cmp32ImmJmp('lt', 'v3', 10, 'arx_round');
 
-  a.movImm32('v3', 0);
-  a.frameAddr('a0', 128);
-  a.label('arx_ks');
-  a.load32('s0', 'v4', 'v3');
-  a.load32('s1', 'v2', 'v3');
-  a.add32Reg('s0', 's0', 's1');
-  a.store32('a0', 'v3', 's0');
-  a.addImm('v3', 'v3', 4);
-  a.cmp32ImmJmp('lt', 'v3', 64, 'arx_ks');
-
-  a.loadFramePtr('v2', 208);
-  a.subReg('v2', 'v2', 'v0');
-  a.cmpPtrImmJmp('ule', 'v2', 64, 'arx_xor_ready');
-  a.movImm32('v2', 64);
-  a.label('arx_xor_ready');
-
-  a.movImm32('v3', 0);
-  a.loadFramePtr('a1', 192); a.addReg('a1', 'a1', 'v0');
-  a.loadFramePtr('a2', 200); a.addReg('a2', 'a2', 'v0');
-  a.label('arx_xor');
-  a.cmpPtrJmp('uge', 'v3', 'v2', 'arx_xor_done');
-  a.load8('s0', 'a1', 'v3');
-  a.load8('s1', 'a0', 'v3');
-  a.xor32Reg('s0', 's0', 's1');
-  a.store8('a2', 'v3', 's0');
-  a.addImm('v3', 'v3', 1);
-  a.jmp('arx_xor');
-
-  a.label('arx_xor_done');
-  a.addReg('v0', 'v0', 'v2');
-  a.jmp('arx_blk_loop');
-
-  a.label('arx_done');
-  a.frameAddr('a0', 0);
-  a.movImm32('a1', 192);
+  a.cmp32ImmJmp('le', 'v3', 56, 'sf_pad56');
+  // Pad to 64 and transform
+  a.addReg('a0', 'v2', 'v3');
+  a.movImm32('a1', 64);
+  a.subReg('a1', 'a1', 'v3');
   a.callLocal('fn_zero_mem', ['a0', 'a1']);
+  a.callLocal('fn_sha256_transform', ['v0', 'v2']);
+  a.movImm32('v3', 0);
+
+  a.label('sf_pad56');
+  a.addReg('a0', 'v2', 'v3');
+  a.movImm32('a1', 56);
+  a.subReg('a1', 'a1', 'v3');
+  a.callLocal('fn_zero_mem', ['a0', 'a1']);
+
+  // bits_hi = (total_hi << 3) | (total_lo >> 29); bits_lo = total_lo << 3
+  a.load32('s0', 'v0', 32); // total_lo
+  a.load32('s1', 'v0', 36); // total_hi
+  a.shl32Imm('a0', 's1', 3);
+  a.shr32Imm('a1', 's0', 29);
+  a.or32Reg('a0', 'a0', 'a1'); // bits_hi
+  a.shl32Imm('a1', 's0', 3);   // bits_lo
+
+  // Store big-endian at buf[56..63]
+  a.shr32Imm('s0', 'a0', 24); a.store8('v2', 56, 's0');
+  a.shr32Imm('s0', 'a0', 16); a.store8('v2', 57, 's0');
+  a.shr32Imm('s0', 'a0', 8);  a.store8('v2', 58, 's0');
+  a.store8('v2', 59, 'a0');
+  a.shr32Imm('s0', 'a1', 24); a.store8('v2', 60, 's0');
+  a.shr32Imm('s0', 'a1', 16); a.store8('v2', 61, 's0');
+  a.shr32Imm('s0', 'a1', 8);  a.store8('v2', 62, 's0');
+  a.store8('v2', 63, 'a1');
+
+  a.callLocal('fn_sha256_transform', ['v0', 'v2']);
+
+  // Emit h[0..7] big-endian into out32[0..31]
+  a.movImm32('v3', 0);
+  a.label('sf_out');
+  a.cmp32ImmJmp('uge', 'v3', 8, 'sf_done');
+  a.shl32Imm('s0', 'v3', 2);
+  a.load32('a0', 'v0', 's0');
+  a.shr32Imm('s1', 'a0', 24); a.store8('v1', 's0', 's1');
+  a.addImm('a1', 's0', 1); a.shr32Imm('s1', 'a0', 16); a.store8('v1', 'a1', 's1');
+  a.addImm('a1', 's0', 2); a.shr32Imm('s1', 'a0', 8);  a.store8('v1', 'a1', 's1');
+  a.addImm('a1', 's0', 3); a.store8('v1', 'a1', 'a0');
+  a.addImm('v3', 'v3', 1);
+  a.jmp('sf_out');
+  a.label('sf_done');
   a.ret();
 
-  // --- 6. Dalvik Bytecode VM: fn_dalvik_vm_exec(regsCount, insnsPtr, insnsUnits) -> u32 ---
+  // fn_sha256_mem(data, len, out32)
+  a.fnBegin('fn_sha256_mem', 128);
+  a.movReg('v0', 'a0');
+  a.movReg('v1', 'a1');
+  a.movReg('v2', 'a2');
+  a.frameAddr('v3', 0);
+  a.callLocal('fn_sha256_init', ['v3']);
+  a.callLocal('fn_sha256_update', ['v3', 'v0', 'v1']);
+  a.callLocal('fn_sha256_final', ['v3', 'v2']);
+  a.ret();
+
+  // --- 5. Native Dalvik Bytecode Executor for Embedded Protected Methods ---
+  // fn_dalvik_vm_exec(regsCount, insnsPtr, insnsUnits) -> u32
   a.fnBegin('fn_dalvik_vm_exec', 272);
   a.movReg('v0', 'a0');
   a.movReg('v1', 'a1');
@@ -801,59 +734,21 @@ export function buildNativeShieldElf(input: NativeBuildInput): Uint8Array {
   a.movReg('rv', 'v4');
   a.ret();
 
-  // --- 7. Protected Method Dispatchers ---
-  // fn_dispatch_method(env, thiz, unused, recOff)
-  a.fnBegin('fn_dispatch_method', 32);
+  // --- 6. Protected Method Dispatchers (Read Directly from .rodata) ---
+  // fn_dispatch_method(env, thiz, unused, codeItemPtr) -> u32
+  a.fnBegin('fn_dispatch_method', 16);
   a.movReg('v0', 'a3');
-  a.leaBss('s0', 'g_vault_ptr'); a.loadPtr('v1', 's0', 0);
-  a.cmpPtrImmJmp('eq', 'v1', 0, 'dm_ret0');
-  a.leaBss('s0', 'g_vault_len'); a.loadPtr('v2', 's0', 0);
-  a.addImm('s0', 'v0', 40 + 24);
-  a.cmpPtrJmp('ugt', 's0', 'v2', 'dm_ret0');
-  a.addImm('s1', 'v0', 40);
-  a.addReg('v1', 'v1', 's1');
-  a.load32('v3', 'v1', 20);
-  a.cmp32ImmJmp('ule', 'v3', 16, 'dm_ret0');
-  a.addReg('s0', 's0', 'v3');
-  a.cmpPtrJmp('ugt', 's0', 'v2', 'dm_ret0');
-
-  a.subImm('v4', 'v3', 16);
-  a.callGot('malloc', ['v4']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'dm_ret0');
-  a.storeFramePtr(0, 'rv');
-  a.addImm('a0', 'v1', 24);
-  a.addImm('a3', 'v1', 4);
-  a.callLocal('fn_arx256_xor', ['a0', 'rv', 'v4', 'a3']);
-
-  a.movImm32('v0', 0);
-  a.loadFramePtr('v1', 0);
-  a.subImm('s0', 'v4', 16);
-  a.cmp32ImmJmp('lt', 's0', 16, 'dm_wipe');
-  a.load16('a0', 'v1', 4);
-  a.addImm('a1', 'v1', 16);
-  a.load32('a2', 'a1', 12);
-  a.shl32Imm('s1', 'a2', 1);
-  a.addImm('s1', 's1', 16);
-  a.cmp32Jmp('ugt', 's1', 's0', 'dm_wipe');
-  a.addImm('a1', 'a1', 16);
+  a.cmpPtrImmJmp('eq', 'v0', 0, 'dm_ret0');
+  a.load16('a0', 'v0', 0);   // registers_size
+  a.load32('a2', 'v0', 12);  // insns_size (16-bit code units)
+  a.addImm('a1', 'v0', 16);  // insns[]
   a.callLocal('fn_dalvik_vm_exec', ['a0', 'a1', 'a2']);
-  a.movReg('v0', 'rv');
-
-  a.label('dm_wipe');
-  a.loadFramePtr('a0', 0);
-  a.callLocal('fn_zero_mem', ['a0', 'v4']);
-  a.loadFramePtr('a0', 0);
-  a.callGot('free', ['a0']);
-  a.movReg('rv', 'v0');
   a.ret();
-
   a.label('dm_ret0');
   a.movImm32('rv', 0);
   a.ret();
 
-  // fn_dispatch_act_oncreate(env, thiz, savedInstanceState, recOff)
-  // Resolves ACTUAL superclass of thiz via GetSuperclass(GetObjectClass(thiz)) so
-  // AppCompatActivity / FragmentActivity / ComponentActivity.onCreate() executes properly!
+  // fn_dispatch_act_oncreate(env, thiz, savedInstanceState, codeItemPtr)
   a.fnBegin('fn_dispatch_act_oncreate', 48);
   a.movReg('v0', 'a0');
   a.movReg('v1', 'a1');
@@ -893,1867 +788,978 @@ export function buildNativeShieldElf(input: NativeBuildInput): Uint8Array {
   emitClearExcIfAny('v0');
 
   a.label('ao_body');
-  a.callLocal('fn_dispatch_method', ['v0', 'v1', 0, 'v3']);
+  a.callLocal('fn_dispatch_method', ['v0', 'v1', 'v2', 'v3']);
   a.ret();
 
-  for (let i = 0; i < strippedRecords.length; i++) {
-    const rec = strippedRecords[i];
-    const isActOnCreate =
-      rec.methodName === 'onCreate' && rec.protoSignature === '(Landroid/os/Bundle;)V';
+  // Per-method trampolines pointing directly at embedded .rodata code_item
+  for (let i = 0; i < methodMetas.length; i++) {
+    const m = methodMetas[i];
     a.fnBegin(`tramp_${i}`, 16);
-    a.movImm32('a3', rec.vaultRecordOffset);
-    a.callLocal(
-      isActOnCreate ? 'fn_dispatch_act_oncreate' : 'fn_dispatch_method',
-      ['a0', 'a1', 'a2', 'a3']
-    );
+    a.leaData('a3', m.codeLabel);
+    if (m.isActivityOnCreate) {
+      a.callLocal('fn_dispatch_act_oncreate', ['a0', 'a1', 'a2', 'a3']);
+    } else {
+      a.movImm32('a2', 0);
+      a.callLocal('fn_dispatch_method', ['a0', 'a1', 'a2', 'a3']);
+    }
     a.ret();
   }
 
-  // --- 8. fn_audit_tamper() ---
-  a.fnBegin('fn_audit_tamper', 4112);
-  if (config.disablePtraceDumpable) {
-    a.callGot('prctl', [4, 0, 0, 0, 0]);
-  }
+  // --- 7. ZIP EOCD Helper ---
+  // fn_find_eocd(fd, out16) -> 1 ok / 0 fail
+  // out16: +0 u32 eocdOffset, +4 u32 cdSize, +8 u32 cdOffset, +12 u32 fileSize
+  a.fnBegin('fn_find_eocd', 32);
+  a.movReg('v0', 'a0'); // fd
+  a.movReg('v1', 'a1'); // out16
 
-  a.leaData('a0', 'p_status');
-  a.callGot('open', ['a0', 0]);
-  a.movReg('v0', 'rv');
-  a.cmp32ImmJmp('lt', 'v0', 0, 'at_maps');
-  a.frameAddr('a1', 0);
-  a.callGot('read', ['v0', 'a1', 2048]);
-  a.movReg('v1', 'rv');
-  a.callGot('close', ['v0']);
-  a.cmpPtrImmJmp('le', 'v1', 0, 'at_maps');
-  a.frameAddr('a0', 0);
-  a.movImm32('s0', 0);
-  a.store8('a0', 'v1', 's0');
-  a.leaData('a1', 'p_tracer');
-  a.callLocal('fn_find_ptr', ['a0', 'a1']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'at_maps');
-  a.addImm('v0', 'rv', 10);
-  a.label('at_tp_skip');
-  a.load8('s0', 'v0', 0);
-  a.cmp32ImmJmp('eq', 's0', 32, 'at_tp_adv');
-  a.cmp32ImmJmp('eq', 's0', 9, 'at_tp_adv');
-  a.jmp('at_tp_chk');
-  a.label('at_tp_adv');
-  a.addImm('v0', 'v0', 1);
-  a.jmp('at_tp_skip');
-  a.label('at_tp_chk');
-  a.cmp32ImmJmp('lt', 's0', 49, 'at_maps');
-  a.cmp32ImmJmp('gt', 's0', 57, 'at_maps');
-  a.leaBss('s0', 'g_tampered');
-  a.load32('s1', 's0', 0);
-  a.movImm32('a0', 1);
-  a.or32Reg('s1', 's1', 'a0');
-  a.store32('s0', 0, 's1');
-
-  a.label('at_maps');
-  a.leaData('a0', 'p_maps');
-  a.callGot('open', ['a0', 0]);
-  a.movReg('v0', 'rv');
-  a.cmp32ImmJmp('lt', 'v0', 0, 'at_done');
-
-  a.label('at_maps_read');
-  a.frameAddr('a1', 0);
-  a.callGot('read', ['v0', 'a1', 4095]);
-  a.cmpPtrImmJmp('le', 'rv', 0, 'at_maps_close');
-  a.frameAddr('v1', 0);
-  a.movImm32('s0', 0);
-  a.store8('v1', 'rv', 's0');
-
-  a.label('at_line_loop');
-  a.load8('s0', 'v1', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'at_maps_read');
-  a.movReg('v2', 'v1');
-  a.label('at_eol');
-  a.load8('s0', 'v2', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'at_eol_done');
-  a.cmp32ImmJmp('eq', 's0', 10, 'at_eol_nl');
-  a.addImm('v2', 'v2', 1);
-  a.jmp('at_eol');
-  a.label('at_eol_nl');
-  a.movImm32('s0', 0);
-  a.store8('v2', 0, 's0');
-  a.addImm('v2', 'v2', 1);
-  a.label('at_eol_done');
-
-  a.leaBss('v3', 'g_apk_path');
-  a.load8('s0', 'v3', 0);
-  a.cmp32ImmJmp('ne', 's0', 0, 'at_chk_hooks');
-  a.leaData('a1', 'p_dotapk');
-  a.callLocal('fn_contains_icase', ['v1', 'a1']);
-  a.cmp32ImmJmp('eq', 'rv', 0, 'at_chk_hooks');
-  a.leaData('a1', 'p_system');
-  a.callLocal('fn_contains_icase', ['v1', 'a1']);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'at_chk_hooks');
-  a.leaData('a1', 'p_apex');
-  a.callLocal('fn_contains_icase', ['v1', 'a1']);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'at_chk_hooks');
-  a.movReg('v4', 'v1');
-  a.label('at_find_slash');
-  a.load8('s0', 'v4', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'at_chk_hooks');
-  a.cmp32ImmJmp('eq', 's0', 47, 'at_copy_apk');
-  a.addImm('v4', 'v4', 1);
-  a.jmp('at_find_slash');
-  a.label('at_copy_apk');
-  a.movImm32('s1', 0);
-  a.label('at_copy_apk_l');
-  a.cmp32ImmJmp('uge', 's1', 510, 'at_copy_apk_end');
-  a.load8('s0', 'v4', 's1');
-  a.cmp32ImmJmp('eq', 's0', 0, 'at_copy_apk_end');
-  a.cmp32ImmJmp('eq', 's0', 32, 'at_copy_apk_end');
-  a.store8('v3', 's1', 's0');
-  a.addImm('s1', 's1', 1);
-  a.jmp('at_copy_apk_l');
-  a.label('at_copy_apk_end');
-  a.movImm32('s0', 0);
-  a.store8('v3', 's1', 's0');
-
-  a.label('at_chk_hooks');
-  if (config.antiFridaSyscallScan) {
-    for (const sym of ['p_frida', 'p_gum', 'p_linj']) {
-      const okLbl = a.newLabel('frida_ok');
-      a.leaData('a1', sym);
-      a.callLocal('fn_contains_icase', ['v1', 'a1']);
-      a.cmp32ImmJmp('eq', 'rv', 0, okLbl);
-      a.leaBss('s0', 'g_tampered');
-      a.load32('s1', 's0', 0);
-      a.movImm32('a0', 2);
-      a.or32Reg('s1', 's1', 'a0');
-      a.store32('s0', 0, 's1');
-      a.label(okLbl);
-    }
-  }
-  if (config.antiXposedMagiskCheck) {
-    for (const sym of ['p_xposed', 'p_lsposed', 'p_zygisk', 'p_riru']) {
-      const okLbl = a.newLabel('xp_ok');
-      a.leaData('a1', sym);
-      a.callLocal('fn_contains_icase', ['v1', 'a1']);
-      a.cmp32ImmJmp('eq', 'rv', 0, okLbl);
-      a.leaBss('s0', 'g_tampered');
-      a.load32('s1', 's0', 0);
-      a.movImm32('a0', 4);
-      a.or32Reg('s1', 's1', 'a0');
-      a.store32('s0', 0, 's1');
-      a.label(okLbl);
-    }
-  }
-
-  a.movReg('v1', 'v2');
-  a.jmp('at_line_loop');
-
-  a.label('at_maps_close');
-  a.callGot('close', ['v0']);
-  a.label('at_done');
-  a.ret();
-
-  // --- 9. fn_extract_apk_cert_hex(outHex65) -> 1 if extracted, 0 else ---
-  // Stack: 0..31 digest32, 32..63 footer24, 64..71 fd, 72..79 fileSize, 80..87 cdOffset, 88..95 blockSize, 96..103 outHexPtr, 104..111 bufPtr
-  a.fnBegin('fn_extract_apk_cert_hex', 128);
-  a.storeFramePtr(96, 'a0');
-  a.leaBss('a0', 'g_apk_path');
-  a.load8('s0', 'a0', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'ex_fail0');
-
-  a.callGot('open', ['a0', 0]);
-  a.movReg('v0', 'rv');
-  a.cmp32ImmJmp('lt', 'v0', 0, 'ex_fail0');
-  a.storeFramePtr(64, 'v0');
-
-  // lseek(fd, 0, SEEK_END=2)
-  a.callGot('lseek', ['v0', 0, 2]);
-  a.movReg('v1', 'rv'); // fileSize
-  a.cmpPtrImmJmp('lt', 'v1', 32, 'ex_close_fail');
-  a.storeFramePtr(72, 'v1');
+  a.callGot('lseek', ['v0', 0, 2]); // SEEK_END
+  a.cmpPtrImmJmp('lt', 'rv', 22, 'fe_fail');
+  // Cap check: only handle APKs <= 2 GiB (safe 32-bit off_t on ARM32)
+  a.movReg('v2', 'rv'); // fileSize
+  a.store32('v1', 12, 'v2');
 
   // tailLen = min(fileSize, 65557)
-  a.movImm32('v2', 65557);
-  a.cmpPtrJmp('ule', 'v2', 'v1', 'ex_tail_ready');
-  a.movReg('v2', 'v1');
-  a.label('ex_tail_ready');
+  a.movImm32('v3', 65557);
+  a.cmp32Jmp('ule', 'v3', 'v2', 'fe_alloc');
+  a.movReg('v3', 'v2');
 
-  a.subReg('a1', 'v1', 'v2'); // tailOff = fileSize - tailLen
-  a.callGot('lseek', ['v0', 'a1', 0]);
-  a.cmpPtrImmJmp('lt', 'rv', 0, 'ex_close_fail');
-
-  a.callGot('malloc', ['v2']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'ex_close_fail');
-  a.movReg('v3', 'rv'); // tailBuf
-  a.callGot('read', ['v0', 'v3', 'v2']);
-  a.cmpPtrJmp('ne', 'rv', 'v2', 'ex_free_tail_fail');
-
-  // Scan backwards for EOCD 0x50 0x4b 0x05 0x06 (0x06054b50)
-  a.subImm('v4', 'v2', 22);
-  a.label('ex_eocd_loop');
-  a.load32('s0', 'v3', 'v4');
-  a.movImm32('s1', 0x06054b50);
-  a.cmp32Jmp('eq', 's0', 's1', 'ex_eocd_found');
-  a.cmp32ImmJmp('eq', 'v4', 0, 'ex_free_tail_fail');
-  a.subImm('v4', 'v4', 1);
-  a.jmp('ex_eocd_loop');
-
-  a.label('ex_eocd_found');
-  a.addReg('s0', 'v3', 'v4');
-  a.load32('v4', 's0', 16); // cdOffset
-  a.storeFramePtr(80, 'v4');
-  a.callGot('free', ['v3']);
-
-  a.cmp32ImmJmp('lt', 'v4', 32, 'ex_close_fail');
-  a.loadFramePtr('v0', 64); // fd
-  a.subImm('a1', 'v4', 24);
-  a.callGot('lseek', ['v0', 'a1', 0]);
-  a.frameAddr('a1', 32);
-  a.callGot('read', ['v0', 'a1', 24]);
-  a.cmpPtrImmJmp('ne', 'rv', 24, 'ex_close_fail');
-
-  // Check "APK Sig Block 42" (16 bytes at frame[32+8])
-  a.frameAddr('s0', 40);
-  a.leaData('s1', 's_sig_magic');
-  a.movImm32('v2', 0);
-  a.label('ex_sig_cmp');
-  a.load8('a0', 's0', 'v2');
-  a.load8('a1', 's1', 'v2');
-  a.cmp32Jmp('ne', 'a0', 'a1', 'ex_close_fail');
-  a.addImm('v2', 'v2', 1);
-  a.cmp32ImmJmp('lt', 'v2', 16, 'ex_sig_cmp');
-
-  a.frameAddr('s0', 32);
-  a.load32('v3', 's0', 0); // blockSize (low 32)
-  a.cmp32ImmJmp('lt', 'v3', 32, 'ex_close_fail');
-  a.cmp32Jmp('ugt', 'v3', 'v4', 'ex_close_fail');
-  a.subReg('a1', 'v4', 'v3');
-  a.subImm('a1', 'a1', 8); // blockStart = cdOffset - blockSize - 8
-  a.cmpPtrImmJmp('lt', 'a1', 0, 'ex_close_fail');
-
-  a.callGot('lseek', ['v0', 'a1', 0]);
-  a.addImm('v3', 'v3', 8); // allocLen = blockSize + 8
-  a.storeFramePtr(88, 'v3');
+  a.label('fe_alloc');
   a.callGot('malloc', ['v3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'ex_close_fail');
-  a.movReg('v1', 'rv'); // blockBuf
-  a.storeFramePtr(104, 'v1');
-  a.callGot('read', ['v0', 'v1', 'v3']);
-  a.cmpPtrJmp('ne', 'rv', 'v3', 'ex_free_blk_fail');
+  a.cmpPtrImmJmp('eq', 'rv', 0, 'fe_fail');
+  a.movReg('v4', 'rv'); // tailBuf
 
-  a.callGot('close', ['v0']);
-  a.movImm32('s0', -1);
-  a.storeFramePtr(64, 's0');
+  a.subReg('a1', 'v2', 'v3'); // tailStart
+  a.storeFrame32(0, 'a1');
+  a.callGot('lseek', ['v0', 'a1', 0]); // SEEK_SET
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'fe_free_fail');
+  a.callLocal('fn_read_exact', ['v0', 'v4', 'v3']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'fe_free_fail');
 
-  // Walk pairs inside blockBuf[8 .. allocLen - 24]
-  a.movImm32('v2', 8); // pos
-  a.subImm('v3', 'v3', 24); // pairsEnd
-  a.label('ex_pair_loop');
-  a.addImm('s0', 'v2', 12);
-  a.cmp32Jmp('ugt', 's0', 'v3', 'ex_free_blk_fail');
-  a.load32('v4', 'v1', 'v2'); // pairLen
-  a.addImm('v2', 'v2', 8);
-  a.cmp32ImmJmp('lt', 'v4', 4, 'ex_free_blk_fail');
-  a.addReg('s0', 'v2', 'v4');
-  a.cmp32Jmp('ugt', 's0', 'v3', 'ex_free_blk_fail');
+  // Scan backwards for 0x06054b50 where pos + 22 + commentLen == tailLen
+  a.subImm('s0', 'v3', 22);
+  a.label('fe_scan');
+  a.cmp32ImmJmp('lt', 's0', 0, 'fe_free_fail');
+  a.load32('a0', 'v4', 's0');
+  a.movImm32('a1', 0x06054b50);
+  a.cmp32Jmp('ne', 'a0', 'a1', 'fe_next');
+  a.addImm('a2', 's0', 20);
+  a.load16('a2', 'v4', 'a2'); // commentLen
+  a.addImm('a3', 's0', 22);
+  a.add32Reg('a3', 'a3', 'a2');
+  a.cmp32Jmp('ne', 'a3', 'v3', 'fe_next');
 
-  a.load32('s0', 'v1', 'v2'); // pairId
-  a.movImm32('s1', 0x7109871a);
-  a.cmp32Jmp('ne', 's0', 's1', 'ex_next_pair');
-  a.cmp32ImmJmp('lt', 'v4', 24, 'ex_next_pair');
+  // Found valid EOCD!
+  a.loadFrame32('a0', 0); // tailStart
+  a.add32Reg('a0', 'a0', 's0'); // eocdOffset
+  a.addImm('a2', 's0', 12); a.load32('a1', 'v4', 'a2'); // cdSize
+  a.addImm('a2', 's0', 16); a.load32('a2', 'v4', 'a2'); // cdOffset
+  a.cmp32Jmp('ugt', 'a2', 'a0', 'fe_free_fail');
+  a.add32Reg('a3', 'a2', 'a1');
+  a.cmp32Jmp('ugt', 'a3', 'a0', 'fe_free_fail');
+  a.cmp32Jmp('ult', 'a3', 'a2', 'fe_free_fail'); // overflow check
 
-  // Parse v2 signer -> signedData -> digests -> certs -> first_cert
-  a.addReg('s0', 'v1', 'v2');
-  a.addImm('s0', 's0', 4); // v2 ptr
-  a.load32('s1', 's0', 4); // signerLen
-  a.addImm('a0', 's0', 8); // signer ptr
-  a.load32('s1', 'a0', 0); // signedDataLen
-  a.addImm('a1', 'a0', 4); // sd ptr
-  a.load32('s1', 'a1', 0); // digestsLen
-  a.addReg('a2', 'a1', 's1');
-  a.addImm('a2', 'a2', 4); // certsHdr ptr
-  a.load32('s0', 'a2', 0); // certsLen
-  a.cmp32ImmJmp('lt', 's0', 8, 'ex_free_blk_fail');
-  a.load32('v4', 'a2', 4); // firstCertLen
-  a.addImm('a0', 'a2', 8); // certDer ptr
+  a.store32('v1', 0, 'a0');
+  a.store32('v1', 4, 'a1');
+  a.store32('v1', 8, 'a2');
 
-  a.frameAddr('a2', 0); // digest32
-  a.callLocal('fn_sha256', ['a0', 'v4', 'a2']);
-
-  // Hex encode 32 bytes -> outHex65
-  a.loadFramePtr('a0', 96); // outHex65
-  a.frameAddr('a1', 0);
-  a.leaData('a2', 's_hex_digits');
-  a.movImm32('v2', 0);
-  a.label('ex_hex_loop');
-  a.load8('s0', 'a1', 'v2');
-  a.shr32Imm('s1', 's0', 4);
-  a.load8('s1', 'a2', 's1');
-  a.store8('a0', 0, 's1');
-  a.and32Imm('s0', 's0', 0xf);
-  a.load8('s0', 'a2', 's0');
-  a.store8('a0', 1, 's0');
-  a.addImm('a0', 'a0', 2);
-  a.addImm('v2', 'v2', 1);
-  a.cmp32ImmJmp('lt', 'v2', 32, 'ex_hex_loop');
-  a.movImm32('s0', 0);
-  a.store8('a0', 0, 's0');
-
-  a.loadFramePtr('a0', 104);
-  a.callGot('free', ['a0']);
+  a.callGot('free', ['v4']);
   a.movImm32('rv', 1);
   a.ret();
 
-  a.label('ex_next_pair');
-  a.addReg('v2', 'v2', 'v4');
-  a.jmp('ex_pair_loop');
+  a.label('fe_next');
+  a.subImm('s0', 's0', 1);
+  a.jmp('fe_scan');
 
-  a.label('ex_free_tail_fail');
-  a.callGot('free', ['v3']);
-  a.jmp('ex_close_fail');
+  a.label('fe_free_fail');
+  a.callGot('free', ['v4']);
+  a.label('fe_fail');
+  a.movImm32('rv', 0);
+  a.ret();
 
-  a.label('ex_free_blk_fail');
-  a.loadFramePtr('a0', 104);
+  // --- 8. Helper: Hash a file region in Android v2 1 MiB chunks ---
+  // fn_hash_v2_region(fd, regionStart, regionLen, outDigestsCursor) -> chunksWritten (u32), or -1 on error
+  // Uses caller-free 64 KB heap ioBuf (allocated inside for simplicity & clean error paths)
+  // Frame: 0..111 shaCtx, 112..143 chunkDigest32, 144..151 ioBuf, 152..159 prefix[5], 160 chunksWritten
+  a.fnBegin('fn_hash_v2_region', 176);
+  a.movReg('v0', 'a0'); // fd
+  a.movReg('v1', 'a1'); // pos
+  a.movReg('v2', 'a2'); // remRegion
+  a.movReg('v3', 'a3'); // outCursor
+  a.movImm32('s0', 0);
+  a.storeFrame32(160, 's0');
+
+  a.movImm32('a0', IO_BUF_SIZE);
+  a.callGot('malloc', ['a0']);
+  a.cmpPtrImmJmp('eq', 'rv', 0, 'h2_err');
+  a.storeFramePtr(144, 'rv');
+
+  // Empty region case: still hashes [0xa5, 0, 0, 0, 0]
+  a.cmp32ImmJmp('ne', 'v2', 0, 'h2_seek');
+  a.frameAddr('a0', 0);
+  a.callLocal('fn_sha256_init', ['a0']);
+  a.frameAddr('a1', 152);
+  a.movImm32('s0', 0xa5); a.store8('a1', 0, 's0');
+  a.movImm32('s0', 0);    a.store32('a1', 1, 's0');
+  a.frameAddr('a0', 0);
+  a.movImm32('a2', 5);
+  a.callLocal('fn_sha256_update', ['a0', 'a1', 'a2']);
+  a.frameAddr('a0', 0);
+  a.callLocal('fn_sha256_final', ['a0', 'v3']);
+  a.movImm32('s0', 1);
+  a.storeFrame32(160, 's0');
+  a.jmp('h2_ok');
+
+  a.label('h2_seek');
+  a.callGot('lseek', ['v0', 'v1', 0]);
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'h2_free_err');
+
+  a.label('h2_chunk_loop');
+  a.cmp32ImmJmp('eq', 'v2', 0, 'h2_ok');
+  // chunkLen = min(1 MiB, remRegion)
+  a.movImm32('v4', V2_CHUNK_SIZE);
+  a.cmp32Jmp('ule', 'v4', 'v2', 'h2_cl_ok');
+  a.movReg('v4', 'v2');
+  a.label('h2_cl_ok');
+  a.subReg('v2', 'v2', 'v4');
+
+  // Init chunk SHA-256 with prefix [0xa5, u32le(chunkLen)]
+  a.frameAddr('a0', 0);
+  a.callLocal('fn_sha256_init', ['a0']);
+  a.frameAddr('a1', 152);
+  a.movImm32('s0', 0xa5); a.store8('a1', 0, 's0');
+  a.store32('a1', 1, 'v4');
+  a.frameAddr('a0', 0);
+  a.movImm32('a2', 5);
+  a.callLocal('fn_sha256_update', ['a0', 'a1', 'a2']);
+
+  // Stream chunkLen bytes in <= 64 KiB reads
+  a.label('h2_io_loop');
+  a.cmp32ImmJmp('eq', 'v4', 0, 'h2_chunk_fin');
+  a.movImm32('a2', IO_BUF_SIZE);
+  a.cmp32Jmp('ule', 'a2', 'v4', 'h2_io_go');
+  a.movReg('a2', 'v4');
+  a.label('h2_io_go');
+  a.loadFramePtr('a1', 144);
+  a.callGot('read', ['v0', 'a1', 'a2']);
+  a.cmpPtrImmJmp('le', 'rv', 0, 'h2_free_err');
+  a.subReg('v4', 'v4', 'rv');
+  a.frameAddr('a0', 0);
+  a.loadFramePtr('a1', 144);
+  a.callLocal('fn_sha256_update', ['a0', 'a1', 'rv']);
+  a.jmp('h2_io_loop');
+
+  a.label('h2_chunk_fin');
+  a.frameAddr('a0', 0);
+  a.callLocal('fn_sha256_final', ['a0', 'v3']);
+  a.addImm('v3', 'v3', 32);
+  a.loadFrame32('s0', 160);
+  a.addImm('s0', 's0', 1);
+  a.storeFrame32(160, 's0');
+  a.jmp('h2_chunk_loop');
+
+  a.label('h2_ok');
+  a.loadFramePtr('a0', 144);
   a.callGot('free', ['a0']);
-
-  a.label('ex_close_fail');
-  a.loadFramePtr('a0', 64);
-  a.cmp32ImmJmp('lt', 'a0', 0, 'ex_fail0');
-  a.callGot('close', ['a0']);
-
-  a.label('ex_fail0');
-  a.movImm32('rv', 0);
+  a.loadFrame32('rv', 160);
   a.ret();
 
-  // --- 10. Helper: Parse Hex Ptr for /proc/self/maps (64-bit safe!) ---
-  // fn_parse_hex_ptr(linePtr, outEndPtrRef) -> startAddr
-  a.fnBegin('fn_parse_hex_ptr', 16);
-  a.movImm32('v0', 0); // start
-  a.movReg('v1', 'a0');
-  a.movReg('v2', 'a1');
-  a.label('php_l1');
-  a.load8('s0', 'v1', 0);
-  a.cmp32ImmJmp('eq', 's0', 45, 'php_dash'); // '-'
-  a.cmp32ImmJmp('lt', 's0', 48, 'php_fail');
-  a.cmp32ImmJmp('le', 's0', 57, 'php_d1');
-  a.cmp32ImmJmp('lt', 's0', 97, 'php_u1');
-  a.cmp32ImmJmp('le', 's0', 102, 'php_a1');
-  a.jmp('php_fail');
-  a.label('php_u1');
-  a.cmp32ImmJmp('lt', 's0', 65, 'php_fail');
-  a.cmp32ImmJmp('gt', 's0', 70, 'php_fail');
-  a.subImm('s0', 's0', 55);
-  a.jmp('php_acc1');
-  a.label('php_a1');
-  a.subImm('s0', 's0', 87);
-  a.jmp('php_acc1');
-  a.label('php_d1');
-  a.subImm('s0', 's0', 48);
-  a.label('php_acc1');
-  // v0 = (v0 << 4) + s0 (using addReg 4x = exact pointer width on 32 & 64 bit!)
-  a.addReg('v0', 'v0', 'v0');
-  a.addReg('v0', 'v0', 'v0');
-  a.addReg('v0', 'v0', 'v0');
-  a.addReg('v0', 'v0', 'v0');
-  a.addReg('v0', 'v0', 's0');
-  a.addImm('v1', 'v1', 1);
-  a.jmp('php_l1');
-
-  a.label('php_dash');
-  a.addImm('v1', 'v1', 1);
-  a.movImm32('v3', 0); // end
-  a.label('php_l2');
-  a.load8('s0', 'v1', 0);
-  a.cmp32ImmJmp('eq', 's0', 32, 'php_ok');
-  a.cmp32ImmJmp('lt', 's0', 48, 'php_ok');
-  a.cmp32ImmJmp('le', 's0', 57, 'php_d2');
-  a.cmp32ImmJmp('lt', 's0', 97, 'php_u2');
-  a.cmp32ImmJmp('le', 's0', 102, 'php_a2');
-  a.jmp('php_ok');
-  a.label('php_u2');
-  a.cmp32ImmJmp('lt', 's0', 65, 'php_ok');
-  a.cmp32ImmJmp('gt', 's0', 70, 'php_ok');
-  a.subImm('s0', 's0', 55);
-  a.jmp('php_acc2');
-  a.label('php_a2');
-  a.subImm('s0', 's0', 87);
-  a.jmp('php_acc2');
-  a.label('php_d2');
-  a.subImm('s0', 's0', 48);
-  a.label('php_acc2');
-  a.addReg('v3', 'v3', 'v3');
-  a.addReg('v3', 'v3', 'v3');
-  a.addReg('v3', 'v3', 'v3');
-  a.addReg('v3', 'v3', 'v3');
-  a.addReg('v3', 'v3', 's0');
-  a.addImm('v1', 'v1', 1);
-  a.jmp('php_l2');
-
-  a.label('php_ok');
-  a.storePtr('v2', 0, 'v3');
-  a.movReg('rv', 'v0');
+  a.label('h2_free_err');
+  a.loadFramePtr('a0', 144);
+  a.callGot('free', ['a0']);
+  a.label('h2_err');
+  a.movImm32('rv', -1);
   a.ret();
 
-  a.label('php_fail');
-  a.movImm32('rv', 0);
-  a.ret();
+  // --- 9. Real Native APK Signature Scheme v2 Verification ---
+  // fn_verify_apk_signature(apkPath) -> 0 ok | 1 missing/malformed v2 | 2 cert SHA-256 mismatch | 3 v2 digest mismatch | 4 open/eocd fail
+  // Frame:
+  //   0..15:    eocdInfo (eocdOff, cdSize, cdOff, fileSize)
+  //   16..39:   footer[24]
+  //   40..71:   actualCertSha256[32]
+  //   72..103:  declaredV2Digest[32]
+  //   104..135: computedV2Digest[32]
+  //   136..247: shaCtx[112]
+  //   248..255: topPrefix[5]
+  //   256:      sigBlockStart (u32)
+  //   260:      pairsStart (u32)
+  //   264:      pairsEnd (u32)
+  //   268:      v2ValLen (u32)
+  //   272:      chunkCount (u32)
+  //   276:      foundDigest (u32)
+  //   280:      fd (u32)
+  //   288..295: v2Buf ptr
+  //   296..303: digestsBuf ptr
+  //   304..311: eocdBuf ptr
+  //   312:      eocdLen (u32)
+  //   316:      retCode (u32)
+  a.fnBegin('fn_verify_apk_signature', 336);
+  a.movImm32('s0', 0);
+  a.storeFramePtr(288, 's0');
+  a.storeFramePtr(296, 's0');
+  a.storeFramePtr(304, 's0');
+  a.storeFrame32(276, 's0');
 
-  // --- 11. fn_scrub_dex_headers() ---
-  // Scans /proc/self/maps for "classes" or "[anon:dalvik", verifies "dex\n", mprotect RW -> wipe -> RO
-  a.fnBegin('fn_scrub_dex_headers', 4128);
-  if (config.stripHeaderMagicInMemory) {
-    a.leaData('a0', 'p_maps');
-    a.callGot('open', ['a0', 0]);
-    a.movReg('v0', 'rv');
-    a.cmp32ImmJmp('lt', 'v0', 0, 'sd_done');
+  a.callGot('open', ['a0', 0, 0]);
+  a.cmp32ImmJmp('lt', 'rv', 0, 'vs_open_fail');
+  a.storeFrame32(280, 'rv');
 
-    a.label('sd_read');
-    a.frameAddr('a1', 0);
-    a.callGot('read', ['v0', 'a1', 4095]);
-    a.cmpPtrImmJmp('le', 'rv', 0, 'sd_close');
-    a.frameAddr('v1', 0);
-    a.movImm32('s0', 0);
-    a.store8('v1', 'rv', 's0');
+  a.frameAddr('a1', 0);
+  a.callLocal('fn_find_eocd', ['rv', 'a1']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_eocd_fail');
 
-    a.label('sd_line');
-    a.load8('s0', 'v1', 0);
-    a.cmp32ImmJmp('eq', 's0', 0, 'sd_read');
-    a.movReg('v2', 'v1');
-    a.label('sd_eol');
-    a.load8('s0', 'v2', 0);
-    a.cmp32ImmJmp('eq', 's0', 0, 'sd_eol_ok');
-    a.cmp32ImmJmp('eq', 's0', 10, 'sd_eol_nl');
-    a.addImm('v2', 'v2', 1);
-    a.jmp('sd_eol');
-    a.label('sd_eol_nl');
-    a.movImm32('s0', 0);
-    a.store8('v2', 0, 's0');
-    a.addImm('v2', 'v2', 1);
-    a.label('sd_eol_ok');
+  // Check cdOffset >= 24
+  a.loadFrame32('v0', 8); // cdOff
+  a.cmp32ImmJmp('ult', 'v0', 24, 'vs_sig_missing');
 
-    a.leaData('a1', 'p_ronly');
-    a.callLocal('fn_contains_icase', ['v1', 'a1']);
-    a.cmp32ImmJmp('eq', 'rv', 0, 'sd_next_line');
+  // Read 24-byte APK Sig Block footer at cdOff - 24
+  a.subImm('a1', 'v0', 24);
+  a.loadFrame32('a0', 280);
+  a.callGot('lseek', ['a0', 'a1', 0]);
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'vs_sig_missing');
+  a.loadFrame32('a0', 280);
+  a.frameAddr('a1', 16);
+  a.movImm32('a2', 24);
+  a.callLocal('fn_read_exact', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_sig_missing');
 
-    a.leaData('a1', 'p_classes');
-    a.callLocal('fn_contains_icase', ['v1', 'a1']);
-    a.cmp32ImmJmp('ne', 'rv', 0, 'sd_chk_addr');
-    a.leaData('a1', 'p_anondalvik');
-    a.callLocal('fn_contains_icase', ['v1', 'a1']);
-    a.cmp32ImmJmp('ne', 'rv', 0, 'sd_chk_addr');
-    a.leaData('a1', 'p_memfd');
-    a.callLocal('fn_contains_icase', ['v1', 'a1']);
-    a.cmp32ImmJmp('eq', 'rv', 0, 'sd_next_line');
+  // Verify magic "APK Sig Block 42" at footer+8
+  a.frameAddr('a0', 24);
+  a.leaData('a1', 's_sig_magic');
+  a.movImm32('a2', 16);
+  a.callLocal('fn_memcmp_fast', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_sig_missing');
 
-    a.label('sd_chk_addr');
-    a.frameAddr('a1', 4096); // &endAddr
-    a.callLocal('fn_parse_hex_ptr', ['v1', 'a1']);
-    a.movReg('v3', 'rv'); // start
-    a.cmpPtrImmJmp('eq', 'v3', 0, 'sd_next_line');
-    a.loadFramePtr('v4', 4096); // end
-    a.addImm('s0', 'v3', 112);
-    a.cmpPtrJmp('ule', 'v4', 's0', 'sd_next_line');
+  // Check sizeFooter (u64 LE)
+  a.loadFrame32('v1', 16); // sizeFooterLo
+  a.loadFrame32('s0', 20); // sizeFooterHi
+  a.cmp32ImmJmp('ne', 's0', 0, 'vs_sig_missing');
+  a.cmp32ImmJmp('ult', 'v1', 24, 'vs_sig_missing');
+  a.addImm('s1', 'v1', 8);
+  a.cmp32Jmp('ult', 's1', 'v1', 'vs_sig_missing'); // overflow
+  a.loadFrame32('v0', 8); // cdOff
+  a.cmp32Jmp('ugt', 's1', 'v0', 'vs_sig_missing');
 
-    // Check "dex\n" magic = 0x0a786564
-    a.load32('s0', 'v3', 0);
-    a.movImm32('s1', 0x0a786564);
-    a.cmp32Jmp('ne', 's0', 's1', 'sd_next_line');
+  // sigBlockStart = cdOff - (sizeFooter + 8)
+  a.subReg('v2', 'v0', 's1');
+  a.storeFrame32(256, 'v2');
 
-    // mprotect(start, 4096, PROT_READ|PROT_WRITE = 3)
-    a.callGot('mprotect', ['v3', 4096, 3]);
-    a.cmp32ImmJmp('ne', 'rv', 0, 'sd_next_line');
-    a.movImm32('s0', 0);
-    a.store32('v3', 0, 's0');
-    a.store32('v3', 4, 's0');
-    a.callGot('mprotect', ['v3', 4096, 1]); // restore PROT_READ
+  // Verify sizeHeader matches sizeFooter
+  a.loadFrame32('a0', 280);
+  a.callGot('lseek', ['a0', 'v2', 0]);
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'vs_sig_missing');
+  a.loadFrame32('a0', 280);
+  a.frameAddr('a1', 16); // reuse footer scratch? wait keep sizeFooterLo in v1!
+  a.movImm32('a2', 8);
+  a.callLocal('fn_read_exact', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_sig_missing');
+  a.loadFrame32('s0', 16);
+  a.loadFrame32('s1', 20);
+  a.cmp32Jmp('ne', 's0', 'v1', 'vs_sig_missing');
+  a.cmp32ImmJmp('ne', 's1', 0, 'vs_sig_missing');
 
-    a.label('sd_next_line');
-    a.movReg('v1', 'v2');
-    a.jmp('sd_line');
+  // pairsStart = sigBlockStart + 8, pairsEnd = cdOff - 24
+  a.addImm('v3', 'v2', 8);
+  a.loadFrame32('v4', 8);
+  a.subImm('v4', 'v4', 24);
+  a.storeFrame32(260, 'v3');
+  a.storeFrame32(264, 'v4');
 
-    a.label('sd_close');
-    a.callGot('close', ['v0']);
-  }
-  a.label('sd_done');
-  a.ret();
+  // Walk ID-value pairs looking for APK_SIG_BLOCK_V2_ID (0x7109871a)
+  a.label('vs_pair_loop');
+  a.addImm('s0', 'v3', 12);
+  a.cmp32Jmp('ugt', 's0', 'v4', 'vs_sig_missing');
+  a.loadFrame32('a0', 280);
+  a.callGot('lseek', ['a0', 'v3', 0]);
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'vs_sig_missing');
+  a.loadFrame32('a0', 280);
+  a.frameAddr('a1', 16); // 12 bytes: pairLenLo, pairLenHi, pairId
+  a.movImm32('a2', 12);
+  a.callLocal('fn_read_exact', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_sig_missing');
 
-  // --- 12. JNI Helper: fn_load_class(env, loaderOr0, dotNamePtr) -> jclass ---
-  // Stack: 0..15 jvalue[2], 16 clCls, 24 loadClsMid, 32 jname
-  a.fnBegin('fn_load_class', 64);
-  a.movReg('v0', 'a0'); // env
-  a.movReg('v1', 'a1'); // loader
-  a.movReg('v2', 'a2'); // dotName
-  a.movImm32('v3', 0);
-  a.cmpPtrImmJmp('ne', 'v1', 0, 'lc_use_loader');
-  a.callVtable('v0', JNI_FIND_CLASS, ['v2']);
-  a.movReg('v3', 'rv');
-  emitClearExcIfAny('v0');
-  a.movReg('rv', 'v3');
-  a.ret();
+  a.loadFrame32('v0', 16); // pairLenLo
+  a.loadFrame32('s0', 20); // pairLenHi
+  a.cmp32ImmJmp('ne', 's0', 0, 'vs_sig_missing');
+  a.cmp32ImmJmp('ult', 'v0', 4, 'vs_sig_missing');
+  a.addImm('s1', 'v3', 8);
+  a.add32Reg('s1', 's1', 'v0');
+  a.cmp32Jmp('ult', 's1', 'v3', 'vs_sig_missing'); // overflow
+  a.cmp32Jmp('ugt', 's1', 'v4', 'vs_sig_missing'); // past pairsEnd
 
-  a.label('lc_use_loader');
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['v1']);
-  a.storeFramePtr(16, 'rv'); // clCls
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'lc_exc');
-  a.leaData('a2', 'j_load_cls');
-  a.leaData('a3', 'j_load_cls_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['rv', 'a2', 'a3']);
-  a.storeFramePtr(24, 'rv'); // loadClsMid
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'lc_exc');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'lc_exc');
+  a.loadFrame32('a0', 24); // pairId
+  a.movImm32('a1', APK_SIG_BLOCK_V2_ID);
+  a.cmp32Jmp('eq', 'a0', 'a1', 'vs_found_v2');
+  a.movReg('v3', 's1');
+  a.jmp('vs_pair_loop');
 
-  a.callVtable('v0', JNI_NEW_STRING_UTF, ['v2']);
-  a.storeFramePtr(32, 'rv'); // jname
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'lc_exc');
+  a.label('vs_found_v2');
+  // v2ValLen = pairLenLo - 4 (capped at 1 MiB)
+  a.subImm('v0', 'v0', 4);
+  a.cmp32ImmJmp('ult', 'v0', 16, 'vs_sig_missing');
+  a.movImm32('s0', MAX_V2_BLOCK_BYTES);
+  a.cmp32Jmp('ugt', 'v0', 's0', 'vs_sig_missing');
+  a.storeFrame32(268, 'v0');
+
+  a.callGot('malloc', ['v0']);
+  a.cmpPtrImmJmp('eq', 'rv', 0, 'vs_sig_missing');
+  a.storeFramePtr(288, 'rv');
+
+  // Read v2 block value (already seeked right after pairId!)
+  a.loadFrame32('a0', 280);
+  a.loadFrame32('a2', 268);
+  a.callLocal('fn_read_exact', ['a0', 'rv', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_sig_missing');
+
+  // Strict bounds-checked parse of v2 signersSeq -> first signer -> signedData
+  // v0 = curPtr, v1 = endPtr
+  a.loadFramePtr('v0', 288);
+  a.loadFrame32('s0', 268);
+  a.addReg('v1', 'v0', 's0');
+
+  // signersSeqLen
+  a.addImm('s0', 'v0', 4); a.cmpPtrJmp('ugt', 's0', 'v1', 'vs_sig_missing');
+  a.load32('a0', 'v0', 0); a.addImm('v0', 'v0', 4);
+  a.addReg('s0', 'v0', 'a0'); a.cmpPtrJmp('ult', 's0', 'v0', 'vs_sig_missing'); a.cmpPtrJmp('ugt', 's0', 'v1', 'vs_sig_missing');
+  a.movReg('v1', 's0');
+
+  // first signerLen
+  a.addImm('s0', 'v0', 4); a.cmpPtrJmp('ugt', 's0', 'v1', 'vs_sig_missing');
+  a.load32('a0', 'v0', 0); a.addImm('v0', 'v0', 4);
+  a.addReg('s0', 'v0', 'a0'); a.cmpPtrJmp('ult', 's0', 'v0', 'vs_sig_missing'); a.cmpPtrJmp('ugt', 's0', 'v1', 'vs_sig_missing');
+  a.movReg('v1', 's0');
+
+  // signedDataLen
+  a.addImm('s0', 'v0', 4); a.cmpPtrJmp('ugt', 's0', 'v1', 'vs_sig_missing');
+  a.load32('a0', 'v0', 0); a.addImm('v0', 'v0', 4);
+  a.addReg('s0', 'v0', 'a0'); a.cmpPtrJmp('ult', 's0', 'v0', 'vs_sig_missing'); a.cmpPtrJmp('ugt', 's0', 'v1', 'vs_sig_missing');
+  a.movReg('v1', 's0'); // v1 = signedDataEnd
+
+  // digestsSeqLen
+  a.addImm('s0', 'v0', 4); a.cmpPtrJmp('ugt', 's0', 'v1', 'vs_sig_missing');
+  a.load32('a0', 'v0', 0); a.addImm('v0', 'v0', 4);
+  a.addReg('v2', 'v0', 'a0'); // v2 = digestsEnd
+  a.cmpPtrJmp('ult', 'v2', 'v0', 'vs_sig_missing');
+  a.cmpPtrJmp('ugt', 'v2', 'v1', 'vs_sig_missing');
+
+  // Walk digestsSeq entries to find V2_ALG_ECDSA_SHA256 (0x0201) with len 32
+  a.movReg('v3', 'v0');
+  a.label('vs_dig_loop');
+  a.addImm('s0', 'v3', 4);
+  a.cmpPtrJmp('ugt', 's0', 'v2', 'vs_dig_done');
+  a.load32('a0', 'v3', 0); // recordLen
+  a.addImm('v3', 'v3', 4);
+  a.addReg('v4', 'v3', 'a0'); // recordEnd
+  a.cmpPtrJmp('ult', 'v4', 'v3', 'vs_sig_missing');
+  a.cmpPtrJmp('ugt', 'v4', 'v2', 'vs_sig_missing');
+  a.addImm('s0', 'v3', 8);
+  a.cmpPtrJmp('ugt', 's0', 'v4', 'vs_dig_next');
+  a.load32('a0', 'v3', 0); // algId
+  a.load32('a1', 'v3', 4); // digestLen
+  a.movImm32('s0', V2_ALG_ECDSA_SHA256);
+  a.cmp32Jmp('ne', 'a0', 's0', 'vs_dig_next');
+  a.cmp32ImmJmp('ne', 'a1', 32, 'vs_dig_next');
+  a.addImm('s0', 'v3', 8 + 32);
+  a.cmpPtrJmp('ugt', 's0', 'v4', 'vs_dig_next');
+  // Found declared v2 SHA-256 digest!
+  a.frameAddr('a0', 72);
+  a.addImm('a1', 'v3', 8);
+  a.movImm32('a2', 32);
+  a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
+  a.movImm32('s0', 1);
+  a.storeFrame32(276, 's0');
+  a.jmp('vs_dig_done');
+  a.label('vs_dig_next');
+  a.movReg('v3', 'v4');
+  a.jmp('vs_dig_loop');
+
+  a.label('vs_dig_done');
+  a.loadFrame32('s0', 276);
+  a.cmp32ImmJmp('eq', 's0', 0, 'vs_sig_missing');
+
+  // Now parse certsSeq right at v2 (digestsEnd)
+  a.movReg('v0', 'v2');
+  a.addImm('s0', 'v0', 4); a.cmpPtrJmp('ugt', 's0', 'v1', 'vs_sig_missing');
+  a.load32('a0', 'v0', 0); a.addImm('v0', 'v0', 4);
+  a.addReg('v2', 'v0', 'a0'); // certsEnd
+  a.cmpPtrJmp('ult', 'v2', 'v0', 'vs_sig_missing');
+  a.cmpPtrJmp('ugt', 'v2', 'v1', 'vs_sig_missing');
+
+  // First certLen + DER bytes
+  a.addImm('s0', 'v0', 4); a.cmpPtrJmp('ugt', 's0', 'v2', 'vs_sig_missing');
+  a.load32('a1', 'v0', 0); a.addImm('a0', 'v0', 4);
+  a.cmp32ImmJmp('eq', 'a1', 0, 'vs_sig_missing');
+  a.addReg('s0', 'a0', 'a1'); a.cmpPtrJmp('ult', 's0', 'a0', 'vs_sig_missing'); a.cmpPtrJmp('ugt', 's0', 'v2', 'vs_sig_missing');
+
+  // SHA-256(firstCertDer) constant-time compare vs b_expected_cert
+  a.frameAddr('a2', 40);
+  a.callLocal('fn_sha256_mem', ['a0', 'a1', 'a2']);
+  a.frameAddr('a0', 40);
+  a.leaData('a1', 'b_expected_cert');
+  a.movImm32('a2', 32);
+  a.callLocal('fn_memeq_ct', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_cert_mismatch');
+
+  // Free v2Buf now that declaredDigest is saved and cert matched
+  a.loadFramePtr('a0', 288);
+  a.callGot('free', ['a0']);
+  a.movImm32('s0', 0);
+  a.storeFramePtr(288, 's0');
+
+  // Recompute real Android v2 chunked SHA-256 over:
+  //   Region 1: [0, sigBlockStart)
+  //   Region 2: [cdOff, eocdOff)
+  //   Region 3: EOCD buffer with bytes [16..19] patched to sigBlockStart
+  a.loadFrame32('v0', 256); // sigBlockStart
+  a.loadFrame32('v1', 8);   // cdOff
+  a.loadFrame32('v2', 0);   // eocdOff
+  a.loadFrame32('v3', 12);  // fileSize
+
+  // Estimate max chunk count = (v0/1M + 1) + ((v2-v1)/1M + 1) + 2
+  a.shr32Imm('s0', 'v0', 20);
+  a.subReg('s1', 'v2', 'v1');
+  a.shr32Imm('s1', 's1', 20);
+  a.add32Reg('s0', 's0', 's1');
+  a.addImm('s0', 's0', 4);
+  a.shl32Imm('a0', 's0', 5); // * 32 bytes
+  a.callGot('malloc', ['a0']);
+  a.cmpPtrImmJmp('eq', 'rv', 0, 'vs_digest_mismatch');
+  a.storeFramePtr(296, 'rv');
+  a.movReg('v4', 'rv'); // current digests cursor
+  a.movImm32('s0', 0);
+  a.storeFrame32(272, 's0');
+
+  // Region 1: [0, sigBlockStart)
+  a.loadFrame32('a0', 280);
+  a.movImm32('a1', 0);
+  a.loadFrame32('a2', 256);
+  a.callLocal('fn_hash_v2_region', ['a0', 'a1', 'a2', 'v4']);
+  a.cmp32ImmJmp('lt', 'rv', 0, 'vs_digest_mismatch');
+  a.storeFrame32(272, 'rv');
+  a.shl32Imm('s0', 'rv', 5);
+  a.addReg('v4', 'v4', 's0');
+
+  // Region 2: [cdOff, eocdOff)
+  a.loadFrame32('a0', 280);
+  a.loadFrame32('a1', 8);
+  a.loadFrame32('a2', 0);
+  a.subReg('a2', 'a2', 'a1');
+  a.callLocal('fn_hash_v2_region', ['a0', 'a1', 'a2', 'v4']);
+  a.cmp32ImmJmp('lt', 'rv', 0, 'vs_digest_mismatch');
+  a.loadFrame32('s1', 272);
+  a.add32Reg('s1', 's1', 'rv');
+  a.storeFrame32(272, 's1');
+  a.shl32Imm('s0', 'rv', 5);
+  a.addReg('v4', 'v4', 's0');
+
+  // Region 3: EOCD with cdOffset patched back to sigBlockStart
+  a.loadFrame32('v2', 0);  // eocdOff
+  a.loadFrame32('v3', 12); // fileSize
+  a.subReg('v3', 'v3', 'v2'); // eocdLen
+  a.cmp32ImmJmp('ult', 'v3', 22, 'vs_digest_mismatch');
+  a.movImm32('s0', 65557);
+  a.cmp32Jmp('ugt', 'v3', 's0', 'vs_digest_mismatch');
+  a.storeFrame32(312, 'v3');
+
+  a.callGot('malloc', ['v3']);
+  a.cmpPtrImmJmp('eq', 'rv', 0, 'vs_digest_mismatch');
+  a.storeFramePtr(304, 'rv');
+
+  a.loadFrame32('a0', 280);
+  a.loadFrame32('a1', 0);
+  a.callGot('lseek', ['a0', 'a1', 0]);
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'vs_digest_mismatch');
+  a.loadFrame32('a0', 280);
+  a.loadFramePtr('a1', 304);
+  a.loadFrame32('a2', 312);
+  a.callLocal('fn_read_exact', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_digest_mismatch');
+
+  // Patch eocd[16..19] = sigBlockStart (u32 LE)
+  a.loadFramePtr('a0', 304);
+  a.loadFrame32('s0', 256);
+  a.store32('a0', 16, 's0');
+
+  // Hash Region 3 into v4: SHA256([0xa5, u32le(eocdLen)] || eocdBuf)
+  a.frameAddr('a0', 136);
+  a.callLocal('fn_sha256_init', ['a0']);
+  a.frameAddr('a1', 248);
+  a.movImm32('s0', 0xa5); a.store8('a1', 0, 's0');
+  a.loadFrame32('s0', 312); a.store32('a1', 1, 's0');
+  a.frameAddr('a0', 136);
+  a.movImm32('a2', 5);
+  a.callLocal('fn_sha256_update', ['a0', 'a1', 'a2']);
+  a.frameAddr('a0', 136);
+  a.loadFramePtr('a1', 304);
+  a.loadFrame32('a2', 312);
+  a.callLocal('fn_sha256_update', ['a0', 'a1', 'a2']);
+  a.frameAddr('a0', 136);
+  a.callLocal('fn_sha256_final', ['a0', 'v4']);
+  a.loadFrame32('s1', 272);
+  a.addImm('s1', 's1', 1);
+  a.storeFrame32(272, 's1');
+
+  // Top-level digest: SHA256([0x5a, u32le(chunkCount)] || chunkDigests[0..chunkCount*32])
+  a.frameAddr('a0', 136);
+  a.callLocal('fn_sha256_init', ['a0']);
+  a.frameAddr('a1', 248);
+  a.movImm32('s0', 0x5a); a.store8('a1', 0, 's0');
+  a.loadFrame32('s0', 272); a.store32('a1', 1, 's0');
+  a.frameAddr('a0', 136);
+  a.movImm32('a2', 5);
+  a.callLocal('fn_sha256_update', ['a0', 'a1', 'a2']);
+  a.frameAddr('a0', 136);
+  a.loadFramePtr('a1', 296);
+  a.loadFrame32('a2', 272);
+  a.shl32Imm('a2', 'a2', 5);
+  a.callLocal('fn_sha256_update', ['a0', 'a1', 'a2']);
+  a.frameAddr('a0', 136);
+  a.frameAddr('a1', 104);
+  a.callLocal('fn_sha256_final', ['a0', 'a1']);
+
+  // Constant-time compare computedV2Digest vs declaredV2Digest
+  a.frameAddr('a0', 104);
+  a.frameAddr('a1', 72);
+  a.movImm32('a2', 32);
+  a.callLocal('fn_memeq_ct', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vs_digest_mismatch');
 
   a.movImm32('s0', 0);
-  a.frameAddr('a3', 0);
-  a.store32('a3', 4, 's0');
-  a.storePtr('a3', 0, 'rv');
-  a.loadFramePtr('a2', 24);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v1', 'a2', 'a3']);
-  a.movReg('v3', 'rv');
-  a.label('lc_exc');
-  emitClearExcIfAny('v0');
-  a.loadFramePtr('a1', 32);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'lc_del_clcls');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.label('lc_del_clcls');
-  a.loadFramePtr('a1', 16);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'lc_done');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.label('lc_done');
-  a.movReg('rv', 'v3');
-  a.ret();
+  a.storeFrame32(316, 's0');
+  a.jmp('vs_cleanup');
 
-  // --- 12b. Async-Signal-Safe String Append: fn_append_cstr(dst, dstEnd, src) -> nextDst ---
-  a.fnBegin('fn_append_cstr', 16);
-  a.movReg('v0', 'a0');
-  a.movReg('v1', 'a1');
-  a.movReg('v2', 'a2');
-  a.cmpPtrImmJmp('eq', 'v2', 0, 'ac_done');
-  a.label('ac_loop');
-  a.cmpPtrJmp('uge', 'v0', 'v1', 'ac_done');
-  a.load8('s0', 'v2', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'ac_done');
-  a.store8('v0', 0, 's0');
-  a.addImm('v0', 'v0', 1);
-  a.addImm('v2', 'v2', 1);
-  a.jmp('ac_loop');
-  a.label('ac_done');
-  a.movImm32('s0', 0);
-  a.store8('v0', 0, 's0');
-  a.movReg('rv', 'v0');
-  a.ret();
+  a.label('vs_sig_missing');
+  a.movImm32('s0', 1); a.storeFrame32(316, 's0'); a.jmp('vs_cleanup');
+  a.label('vs_cert_mismatch');
+  a.movImm32('s0', 2); a.storeFrame32(316, 's0'); a.jmp('vs_cleanup');
+  a.label('vs_digest_mismatch');
+  a.movImm32('s0', 3); a.storeFrame32(316, 's0'); a.jmp('vs_cleanup');
+  a.label('vs_eocd_fail');
+  a.movImm32('s0', 4); a.storeFrame32(316, 's0'); a.jmp('vs_cleanup');
 
-  // --- 12c. Native Signal Handler: fn_signal_handler(sig) ---
-  // Async-signal-safe: records signal, stage, and APK path to g_crash_log_path, restores SIG_DFL & _exit(128+sig)
-  a.fnBegin('fn_signal_handler', 544);
-  a.movReg('v0', 'a0'); // sig
-  a.callGot('signal', ['v0', 0]); // SIG_DFL to prevent recursion
-
-  a.frameAddr('v1', 0); // bufStart
-  a.frameAddr('v2', 496); // bufEnd
-
-  a.leaData('a2', 'sig_hdr');
-  a.callLocal('fn_append_cstr', ['v1', 'v2', 'a2']);
-  a.movReg('v3', 'rv');
-
-  a.cmp32ImmJmp('eq', 'v0', 11, 'sh_11');
-  a.cmp32ImmJmp('eq', 'v0', 6, 'sh_6');
-  a.cmp32ImmJmp('eq', 'v0', 7, 'sh_7');
-  a.cmp32ImmJmp('eq', 'v0', 8, 'sh_8');
-  a.cmp32ImmJmp('eq', 'v0', 4, 'sh_4');
-  a.leaData('a2', 'sig_unk'); a.jmp('sh_sig_app');
-  a.label('sh_11'); a.leaData('a2', 'sig_11'); a.jmp('sh_sig_app');
-  a.label('sh_6');  a.leaData('a2', 'sig_6');  a.jmp('sh_sig_app');
-  a.label('sh_7');  a.leaData('a2', 'sig_7');  a.jmp('sh_sig_app');
-  a.label('sh_8');  a.leaData('a2', 'sig_8');  a.jmp('sh_sig_app');
-  a.label('sh_4');  a.leaData('a2', 'sig_4');
-  a.label('sh_sig_app');
-  a.callLocal('fn_append_cstr', ['v3', 'v2', 'a2']);
-  a.movReg('v3', 'rv');
-
-  a.leaData('a2', 'sig_st');
-  a.callLocal('fn_append_cstr', ['v3', 'v2', 'a2']);
-  a.movReg('v3', 'rv');
-  a.leaBss('s0', 'g_last_stage_ptr');
-  a.loadPtr('a2', 's0', 0);
-  a.callLocal('fn_append_cstr', ['v3', 'v2', 'a2']);
-  a.movReg('v3', 'rv');
-
-  a.leaData('a2', 'sig_apk');
-  a.callLocal('fn_append_cstr', ['v3', 'v2', 'a2']);
-  a.movReg('v3', 'rv');
-  a.leaBss('a2', 'g_apk_path');
-  a.callLocal('fn_append_cstr', ['v3', 'v2', 'a2']);
-  a.movReg('v3', 'rv');
-
-  a.leaData('a2', 'sig_nl');
-  a.callLocal('fn_append_cstr', ['v3', 'v2', 'a2']);
-  a.movReg('v3', 'rv');
-
-  a.leaBss('a0', 'g_crash_log_path');
-  a.load8('s0', 'a0', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'sh_exit');
-  // O_WRONLY|O_CREAT|O_TRUNC = 577, mode = 0600 (384)
-  a.callGot('open', ['a0', 577, 384]);
-  a.movReg('v4', 'rv');
-  a.cmp32ImmJmp('lt', 'v4', 0, 'sh_exit');
-  a.subReg('a2', 'v3', 'v1');
-  a.callGot('write', ['v4', 'v1', 'a2']);
-  a.callGot('close', ['v4']);
-
-  a.label('sh_exit');
-  a.addImm('a0', 'v0', 128);
-  a.callGot('_exit', ['a0']);
-  a.ret();
-
-  // --- 12d. fn_install_signals() ---
-  a.fnBegin('fn_install_signals', 16);
-  for (const sigNum of [11, 6, 7, 8, 4]) {
-    a.leaCode('a1', 'fn_signal_handler');
-    a.callGot('signal', [sigNum, 'a1']);
-  }
-  a.ret();
-
-  // --- 12e. fn_report_native_crash(env, ctxOr0, msgPtr) ---
-  // Sets g_boot_failed = 1 and invokes VanguardCrashHandler.launchCrashUi(ctx, msg)
-  // Stack: 0..15 jvalue[2], 16..31 locals
-  a.fnBegin('fn_report_native_crash', 32);
-  a.movReg('v0', 'a0'); // env
-  a.movReg('v1', 'a1'); // ctx
-  a.movReg('v2', 'a2'); // msgPtr
-
-  a.leaBss('s0', 'g_boot_failed');
-  a.movImm32('s1', 1);
-  a.store32('s0', 0, 's1');
-
-  a.cmpPtrImmJmp('ne', 'v1', 0, 'rnc_have_ctx');
-  a.leaBss('s0', 'g_app_ctx');
-  a.loadPtr('v1', 's0', 0);
-  a.label('rnc_have_ctx');
-
-  a.leaBss('s0', 'g_crash_cls');
-  a.loadPtr('v3', 's0', 0);
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'rnc_ret');
-  a.leaBss('s0', 'g_launch_mid');
-  a.loadPtr('v4', 's0', 0);
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'rnc_ret');
-
-  emitClearExcIfAny('v0');
-  a.callVtable('v0', JNI_NEW_STRING_UTF, ['v2']);
-  a.storeFramePtr(16, 'rv'); // jmsg
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'rnc_exc');
-
-  a.movImm32('s0', 0);
-  a.frameAddr('a3', 0);
-  a.store32('a3', 4, 's0');
-  a.store32('a3', 12, 's0');
-  a.storePtr('a3', 0, 'v1');
-  a.storePtr('a3', 8, 'rv');
-  a.callVtable('v0', JNI_CALL_STATIC_VOID_METHOD_A, ['v3', 'v4', 'a3']);
-
-  a.label('rnc_exc');
-  emitClearExcIfAny('v0');
-  a.loadFramePtr('a1', 16);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'rnc_ret');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.label('rnc_ret');
-  a.ret();
-
-  // --- 12f. fn_merge_dex_elements(env, baseLoader, memLoader) -> 1 merged, 0 fallback ---
-  // Stack: 0..15 jvalue[2], 16..79 locals:
-  //   16: bdlCls, 24: pathListFid, 32: basePathList, 40: memPathList, 48: dexElemsFid,
-  //   56: baseElems, 64: memElems, 72: elemCls, 80: mergedArr, 88: len1, 96: len2
-  a.fnBegin('fn_merge_dex_elements', 112);
-  a.movReg('v0', 'a0'); // env
-  a.movReg('v1', 'a1'); // baseLoader
-  a.movReg('v2', 'a2'); // memLoader
-  a.movImm32('v3', 0); // ret = 0
-
-  a.leaData('a1', 'j_base_cl');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.storeFramePtr(16, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'mde_cleanup');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'mde_cleanup');
-
-  a.loadFramePtr('a1', 16);
-  a.leaData('a2', 'j_path_list');
-  a.leaData('a3', 'j_path_list_sig');
-  a.callVtable('v0', JNI_GET_FIELD_ID, ['a1', 'a2', 'a3']);
-  a.storeFramePtr(24, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'mde_cleanup');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'mde_cleanup');
-
-  a.loadFramePtr('a2', 24);
-  a.callVtable('v0', JNI_GET_OBJECT_FIELD, ['v1', 'a2']);
-  a.storeFramePtr(32, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'mde_cleanup');
-
-  a.loadFramePtr('a2', 24);
-  a.callVtable('v0', JNI_GET_OBJECT_FIELD, ['v2', 'a2']);
-  a.storeFramePtr(40, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'mde_cleanup');
-
-  // plCls = GetObjectClass(basePathList)
-  a.loadFramePtr('a1', 32);
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['a1']);
-  a.movReg('v4', 'rv');
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'mde_cleanup');
-  a.leaData('a2', 'j_dex_elems');
-  a.leaData('a3', 'j_dex_elems_sig');
-  a.callVtable('v0', JNI_GET_FIELD_ID, ['v4', 'a2', 'a3']);
-  a.storeFramePtr(48, 'rv');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v4']);
-  a.loadFramePtr('s0', 48);
-  a.cmpPtrImmJmp('eq', 's0', 0, 'mde_cleanup');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'mde_cleanup');
-
-  a.loadFramePtr('a1', 32);
-  a.loadFramePtr('a2', 48);
-  a.callVtable('v0', JNI_GET_OBJECT_FIELD, ['a1', 'a2']);
-  a.storeFramePtr(56, 'rv'); // baseElems
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'mde_cleanup');
-
-  a.loadFramePtr('a1', 40);
-  a.loadFramePtr('a2', 48);
-  a.callVtable('v0', JNI_GET_OBJECT_FIELD, ['a1', 'a2']);
-  a.storeFramePtr(64, 'rv'); // memElems
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'mde_cleanup');
-
-  a.loadFramePtr('a1', 56);
-  a.callVtable('v0', JNI_GET_ARRAY_LENGTH, ['a1']);
-  a.storeFramePtr(88, 'rv'); // len1
-  a.loadFramePtr('a1', 64);
-  a.callVtable('v0', JNI_GET_ARRAY_LENGTH, ['a1']);
-  a.storeFramePtr(96, 'rv'); // len2
-  a.cmp32ImmJmp('le', 'rv', 0, 'mde_cleanup');
-
-  a.leaData('a1', 'j_elem_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.storeFramePtr(72, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'mde_cleanup');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'mde_cleanup');
-
-  a.loadFramePtr('a1', 88);
-  a.loadFramePtr('s0', 96);
-  a.add32Reg('a1', 'a1', 's0'); // totalLen
-  a.loadFramePtr('a2', 72);
-  a.callVtable('v0', JNI_NEW_OBJECT_ARRAY, ['a1', 'a2', 0]);
-  a.storeFramePtr(80, 'rv'); // mergedArr
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'mde_cleanup');
-
-  // Copy memElems[0..len2-1] -> mergedArr[0..len2-1]
-  a.movImm32('v4', 0);
-  a.label('mde_copy_mem');
-  a.loadFramePtr('s0', 96);
-  a.cmp32Jmp('uge', 'v4', 's0', 'mde_copy_base_init');
-  a.loadFramePtr('a1', 64);
-  a.callVtable('v0', JNI_GET_OBJECT_ARRAY_ELEMENT, ['a1', 'v4']);
-  a.movReg('s1', 'rv');
-  a.loadFramePtr('a1', 80);
-  a.callVtable('v0', JNI_SET_OBJECT_ARRAY_ELEMENT, ['a1', 'v4', 's1']);
-  a.cmpPtrImmJmp('eq', 's1', 0, 'mde_cm_next');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['s1']);
-  a.label('mde_cm_next');
-  a.addImm('v4', 'v4', 1);
-  a.jmp('mde_copy_mem');
-
-  // Copy baseElems[0..len1-1] -> mergedArr[len2 + i]
-  a.label('mde_copy_base_init');
-  a.movImm32('v4', 0);
-  a.label('mde_copy_base');
-  a.loadFramePtr('s0', 88);
-  a.cmp32Jmp('uge', 'v4', 's0', 'mde_set_field');
-  a.loadFramePtr('a1', 56);
-  a.callVtable('v0', JNI_GET_OBJECT_ARRAY_ELEMENT, ['a1', 'v4']);
-  a.movReg('s1', 'rv');
-  a.loadFramePtr('a1', 80);
-  a.loadFramePtr('a2', 96);
-  a.add32Reg('a2', 'a2', 'v4');
-  a.callVtable('v0', JNI_SET_OBJECT_ARRAY_ELEMENT, ['a1', 'a2', 's1']);
-  a.cmpPtrImmJmp('eq', 's1', 0, 'mde_cb_next');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['s1']);
-  a.label('mde_cb_next');
-  a.addImm('v4', 'v4', 1);
-  a.jmp('mde_copy_base');
-
-  a.label('mde_set_field');
-  a.loadFramePtr('a1', 32); // basePathList
-  a.loadFramePtr('a2', 48); // dexElemsFid
-  a.loadFramePtr('a3', 80); // mergedArr
-  a.callVtable('v0', JNI_SET_OBJECT_FIELD, ['a1', 'a2', 'a3']);
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'mde_cleanup');
-  a.movImm32('v3', 1);
-
-  a.label('mde_cleanup');
-  emitClearExcIfAny('v0');
-  for (const slot of [80, 72, 64, 56, 40, 32, 16]) {
-    const lbl = a.newLabel('mde_del');
-    a.loadFramePtr('a1', slot);
-    a.cmpPtrImmJmp('eq', 'a1', 0, lbl);
-    a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
+  a.label('vs_cleanup');
+  for (const slot of [288, 296, 304]) {
+    const lbl = a.newLabel('vs_fr');
+    a.loadFramePtr('a0', slot);
+    a.cmpPtrImmJmp('eq', 'a0', 0, lbl);
+    a.callGot('free', ['a0']);
     a.label(lbl);
   }
-  a.movReg('rv', 'v3');
+  a.loadFrame32('a0', 280);
+  a.callGot('close', ['a0']);
+  a.loadFrame32('rv', 316);
   a.ret();
 
-  // --- 13. JNI Helper: fn_install_classloader(env, context, newLoader) ---
-  // Stack: 0..15 jvalue[2], 16 ctxCls, 24 pkgJstr, 32 atCls, 40 atObj, 48 mPkgs, 56 weakRef, 64 loadedApk
-  a.fnBegin('fn_install_classloader', 96);
-  a.movReg('v0', 'a0'); // env
-  a.movReg('v1', 'a1'); // context
-  a.movReg('v2', 'a2'); // newLoader
+  a.label('vs_open_fail');
+  a.movImm32('rv', 4);
+  a.ret();
 
-  // pkgJstr = context.getPackageName()
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['v1']);
-  a.storeFramePtr(16, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'icl_thread_cl');
-  a.leaData('a2', 'j_get_pkg');
-  a.leaData('a3', 'j_get_pkg_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['rv', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'icl_del_ctxcls');
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v1', 'rv', 'a3']);
-  a.storeFramePtr(24, 'rv');
-  a.label('icl_del_ctxcls');
-  a.loadFramePtr('a1', 16);
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  emitClearExcIfAny('v0');
-  a.loadFramePtr('s0', 24);
-  a.cmpPtrImmJmp('eq', 's0', 0, 'icl_th');
-
-  // atCls = FindClass("android/app/ActivityThread")
-  a.leaData('a1', 'j_at_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.storeFramePtr(32, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'icl_thread_cl');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'icl_thread_cl');
-
-  // atObj = atCls.currentActivityThread()
-  a.loadFramePtr('v3', 32);
-  a.leaData('a2', 'j_cur_at');
-  a.leaData('a3', 'j_cur_at_sig');
-  a.callVtable('v0', JNI_GET_STATIC_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'icl_del_atcls');
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_CALL_STATIC_OBJECT_METHOD_A, ['v3', 'rv', 'a3']);
-  a.storeFramePtr(40, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'icl_del_atcls');
-
-  // mPkgsField = GetFieldID(atCls, "mPackages", "Landroid/util/ArrayMap;") fallback "Ljava/util/Map;"
-  a.leaData('a2', 'j_mpkgs');
-  a.leaData('a3', 'j_arraymap');
-  a.callVtable('v0', JNI_GET_FIELD_ID, ['v3', 'a2', 'a3']);
-  a.movReg('v4', 'rv');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('eq', 'rv', 0, 'icl_got_mpf');
-  a.callVtable('v0', JNI_EXCEPTION_CLEAR, []);
-  a.leaData('a2', 'j_mpkgs');
-  a.leaData('a3', 'j_map');
-  a.callVtable('v0', JNI_GET_FIELD_ID, ['v3', 'a2', 'a3']);
-  a.movReg('v4', 'rv');
-  a.label('icl_got_mpf');
-  emitClearExcIfAny('v0');
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'icl_del_atobj');
-
-  a.loadFramePtr('a1', 40);
-  a.callVtable('v0', JNI_GET_OBJECT_FIELD, ['a1', 'v4']);
-  a.storeFramePtr(48, 'rv'); // mPkgs
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'icl_del_atobj');
-
-  // weakRef = mPkgs.get(pkgJstr)
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['rv']);
-  a.movReg('v3', 'rv'); // mapCls
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'icl_del_mpkgs');
-  a.leaData('a2', 'j_get');
-  a.leaData('a3', 'j_get_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.movReg('v4', 'rv');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'icl_del_mpkgs');
-
-  a.loadFramePtr('s0', 24); // pkgJstr
-  a.movImm32('s1', 0);
-  a.frameAddr('a3', 0);
-  a.store32('a3', 4, 's1');
-  a.storePtr('a3', 0, 's0');
-  a.loadFramePtr('a1', 48);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['a1', 'v4', 'a3']);
-  a.storeFramePtr(56, 'rv'); // weakRef
-  a.label('icl_del_mpkgs');
-  a.loadFramePtr('a1', 48);
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.loadFramePtr('s0', 56);
-  a.cmpPtrImmJmp('eq', 's0', 0, 'icl_del_atobj');
-
-  // loadedApk = weakRef.get()
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['s0']);
-  a.movReg('v3', 'rv');
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'icl_del_wk');
-  a.leaData('a2', 'j_get');
-  a.leaData('a3', 'j_obj_v');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.movReg('v4', 'rv');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'icl_del_wk');
-  a.loadFramePtr('a1', 56);
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['a1', 'v4', 'a3']);
-  a.storeFramePtr(64, 'rv'); // loadedApk
-  a.label('icl_del_wk');
-  a.loadFramePtr('a1', 56);
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.loadFramePtr('s0', 64);
-  a.cmpPtrImmJmp('eq', 's0', 0, 'icl_del_atobj');
-
-  // loadedApk.mClassLoader = newLoader
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['s0']);
-  a.movReg('v3', 'rv');
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'icl_del_la');
-  a.leaData('a2', 'j_mcl');
-  a.leaData('a3', 'j_cl_sig');
-  a.callVtable('v0', JNI_GET_FIELD_ID, ['v3', 'a2', 'a3']);
-  a.movReg('v4', 'rv');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'icl_del_la');
-  a.loadFramePtr('a1', 64);
-  a.callVtable('v0', JNI_SET_OBJECT_FIELD, ['a1', 'v4', 'v2']);
-
-  a.label('icl_del_la');
-  a.loadFramePtr('a1', 64);
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-
-  a.label('icl_del_atobj');
-  a.loadFramePtr('a1', 40);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'icl_del_atcls');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-
-  a.label('icl_del_atcls');
-  a.loadFramePtr('a1', 32);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'icl_thread_cl');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-
-  a.label('icl_thread_cl');
-  emitClearExcIfAny('v0');
-  a.loadFramePtr('a1', 24);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'icl_th');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-
-  a.label('icl_th');
-  a.leaData('a1', 'j_th_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.movReg('v3', 'rv');
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'icl_done');
-  a.leaData('a2', 'j_cur_th');
-  a.leaData('a3', 'j_cur_th_sig');
-  a.callVtable('v0', JNI_GET_STATIC_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'icl_del_thcls');
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_CALL_STATIC_OBJECT_METHOD_A, ['v3', 'rv', 'a3']);
-  a.movReg('v4', 'rv');
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'icl_del_thcls');
-  a.leaData('a2', 'j_set_ccl');
-  a.leaData('a3', 'j_set_ccl_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'icl_del_curth');
+  // --- 10. Real Native APK Central Directory Entry Integrity Verification ---
+  // fn_verify_apk_integrity(apkPath) -> 0 ok | 1 open/eocd fail | 2 missing entry | 3 mismatch
+  // Frame:
+  //   0..15:    eocdInfo (eocdOff, cdSize, cdOff, fileSize)
+  //   16..127:  shaCtx[112]
+  //   128..159: actualSha[32]
+  //   160..191: lfh[30]
+  //   192:      fd (u32)
+  //   196:      idx (u32)
+  //   200:      cdPos (u32)
+  //   204:      compSize (u32)
+  //   208:      localOff (u32)
+  //   212:      retCode (u32)
+  //   216..223: cdBuf ptr
+  //   224..231: ioBuf ptr
+  //   232..239: recPtr
+  a.fnBegin('fn_verify_apk_integrity', 256);
   a.movImm32('s0', 0);
-  a.frameAddr('a3', 0);
-  a.store32('a3', 4, 's0');
-  a.storePtr('a3', 0, 'v2');
-  a.callVtable('v0', JNI_CALL_VOID_METHOD_A, ['v4', 'rv', 'a3']);
-  a.label('icl_del_curth');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v4']);
-  a.label('icl_del_thcls');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
+  a.storeFramePtr(216, 's0');
+  a.storeFramePtr(224, 's0');
 
-  a.label('icl_done');
-  emitClearExcIfAny('v0');
-  a.ret();
-
-  // --- 14. fn_register_protected_methods(env, activeLoader) ---
-  const maxGroupLen = Array.from(classGroups.values()).reduce(
-    (mx, arr) => Math.max(mx, arr.length),
-    1
-  );
-  const jniTableBytes = alignUp(maxGroupLen * 3 * P, 16);
-  a.fnBegin('fn_register_protected_methods', jniTableBytes + 16);
-  a.movReg('v0', 'a0'); // env
-  a.movReg('v1', 'a1'); // activeLoader
-  if (classGroups.size > 0) {
-    let gIdx = 0;
-    for (const [, methods] of classGroups.entries()) {
-      const repId = methods[0].id;
-      const skipLbl = `rpm_skip_${gIdx++}`;
-      a.leaData('a2', `m_cls_${repId}`);
-      a.callLocal('fn_load_class', ['v0', 'v1', 'a2']);
-      a.movReg('v2', 'rv'); // jclass
-      a.cmpPtrImmJmp('eq', 'v2', 0, skipLbl);
-
-      a.frameAddr('v3', 0);
-      methods.forEach((entry, idx) => {
-        const base = idx * 3 * P;
-        a.leaData('s0', `m_name_${entry.id}`);
-        a.storePtr('v3', base + 0 * P, 's0');
-        a.leaData('s0', `m_sig_${entry.id}`);
-        a.storePtr('v3', base + 1 * P, 's0');
-        a.leaCode('s0', `tramp_${entry.id}`);
-        a.storePtr('v3', base + 2 * P, 's0');
-      });
-
-      a.callVtable('v0', JNI_REGISTER_NATIVES, ['v2', 'v3', methods.length]);
-      emitClearExcIfAny('v0');
-      a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v2']);
-      a.label(skipLbl);
-    }
+  if (integrityEntries.length === 0) {
+    a.movImm32('rv', 0);
+    a.ret();
   }
-  a.ret();
 
-  // --- 15. BootstrapApplication.attachBaseContext(Context) native entrypoint ---
-  // Stack layout (768 bytes):
-  //   0..111:   z_stream (112 bytes) / cmdline scratch
-  //   112..191: certHex[80]
-  //   192..223: jvalue[4]
-  //   224..479: local scratch
-  //   480..767: spilled pointers:
-  //     480: env, 488: thiz, 496: baseCtx, 504: activeLoader,
-  //     512: bbArr, 520: dexCount, 528: dexCursor, 536: isCompressed,
-  //     544: dexIdx, 552: bb0 (first ByteBuffer for API 26 fallback), 560: origLen,
-  //     568: compLen, 576: cipherLen, 584: decCompPtr, 592: plainDexPtr,
-  //     600: assetMgrObj, 608: memLoader, 616: ctxCls, 624: kdfBuf, 632: tmpPtr
-  a.fnBegin('bootstrap_attachBaseContext', 768);
-  a.movReg('v0', 'a0'); // env
-  a.movReg('v1', 'a1'); // thiz
-  a.movReg('v2', 'a2'); // baseCtx
-  a.storeFramePtr(480, 'v0');
-  a.storeFramePtr(488, 'v1');
-  a.storeFramePtr(496, 'v2');
-  emitSetStage('st_init');
+  a.callGot('open', ['a0', 0, 0]);
+  a.cmp32ImmJmp('lt', 'rv', 0, 'vi_open_fail');
+  a.storeFrame32(192, 'rv');
 
-  // Cache global app context ref early if non-null
-  a.cmpPtrImmJmp('eq', 'v2', 0, 'bac_super');
-  a.leaBss('s0', 'g_app_ctx');
-  a.loadPtr('s1', 's0', 0);
-  a.cmpPtrImmJmp('ne', 's1', 0, 'bac_super');
-  a.callVtable('v0', JNI_NEW_GLOBAL_REF, ['v2']);
-  a.leaBss('s0', 'g_app_ctx');
-  a.storePtr('s0', 0, 'rv');
-
-  // Step 1: Call super.attachBaseContext(baseCtx) on android/app/Application FIRST
-  a.label('bac_super');
-  a.leaData('a1', 'j_app_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.movReg('v3', 'rv'); // appCls
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_super_exc');
-  a.leaData('a2', 'j_attach_ctx');
-  a.leaData('a3', 'j_ctx_v');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_super_exc');
-  a.movImm32('s0', 0);
-  a.frameAddr('a3', 192);
-  a.store32('a3', 4, 's0');
-  a.storePtr('a3', 0, 'v2');
-  a.callVtable('v0', JNI_CALL_NONVIRTUAL_VOID_METHOD_A, ['v1', 'v3', 'rv', 'a3']);
-  a.label('bac_super_exc');
-  emitClearExcIfAny('v0');
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_chk_crash_proc');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
-
-  // Step 1a: If running in :vg_crash UI process, stop immediately after super.attachBaseContext!
-  a.label('bac_chk_crash_proc');
-  a.leaData('a0', 's_cmdline');
-  a.callGot('open', ['a0', 0]);
-  a.movReg('v3', 'rv');
-  a.cmp32ImmJmp('lt', 'v3', 0, 'bac_chk_init');
   a.frameAddr('a1', 0);
-  a.callGot('read', ['v3', 'a1', 250]);
-  a.movReg('v4', 'rv');
-  a.callGot('close', ['v3']);
-  a.cmpPtrImmJmp('le', 'v4', 0, 'bac_chk_init');
-  a.frameAddr('a0', 0);
+  a.callLocal('fn_find_eocd', ['rv', 'a1']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vi_eocd_fail');
+
+  a.loadFrame32('v0', 4); // cdSize
+  a.cmp32ImmJmp('eq', 'v0', 0, 'vi_eocd_fail');
+  a.movImm32('s0', MAX_CD_BYTES);
+  a.cmp32Jmp('ugt', 'v0', 's0', 'vi_eocd_fail');
+
+  a.callGot('malloc', ['v0']);
+  a.cmpPtrImmJmp('eq', 'rv', 0, 'vi_eocd_fail');
+  a.storeFramePtr(216, 'rv');
+
+  a.movImm32('a0', IO_BUF_SIZE);
+  a.callGot('malloc', ['a0']);
+  a.cmpPtrImmJmp('eq', 'rv', 0, 'vi_eocd_fail');
+  a.storeFramePtr(224, 'rv');
+
+  // Read full Central Directory
+  a.loadFrame32('a0', 192);
+  a.loadFrame32('a1', 8); // cdOff
+  a.callGot('lseek', ['a0', 'a1', 0]);
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'vi_eocd_fail');
+  a.loadFrame32('a0', 192);
+  a.loadFramePtr('a1', 216);
+  a.loadFrame32('a2', 4);
+  a.callLocal('fn_read_exact', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vi_eocd_fail');
+
+  // Loop over all expected integrity entries
   a.movImm32('s0', 0);
-  a.store8('a0', 'v4', 's0');
-  a.leaData('a1', 's_vg_crash_proc');
-  a.callLocal('fn_contains_icase', ['a0', 'a1']);
-  a.cmp32ImmJmp('eq', 'rv', 0, 'bac_chk_init');
-  a.leaBss('s0', 'g_is_crash_proc');
-  a.movImm32('s1', 1);
-  a.store32('s0', 0, 's1');
-  a.ret();
+  a.storeFrame32(196, 's0');
 
-  // Guard: null baseCtx or already initialized
-  a.label('bac_chk_init');
-  a.cmpPtrImmJmp('eq', 'v2', 0, 'bac_ret');
-  a.leaBss('s0', 'g_init_done');
-  a.load32('s1', 's0', 0);
-  a.cmp32ImmJmp('ne', 's1', 0, 'bac_ret');
-  a.movImm32('s1', 1);
-  a.store32('s0', 0, 's1');
+  a.label('vi_entry_loop');
+  a.loadFrame32('v0', 196);
+  a.cmp32ImmJmp('uge', 'v0', integrityEntries.length, 'vi_ok');
 
-  // Cache VanguardCrashHandler class + launchCrashUi / setNativeTrace method IDs
-  a.leaBss('s0', 'g_crash_cls');
-  a.loadPtr('s1', 's0', 0);
-  a.cmpPtrImmJmp('ne', 's1', 0, 'bac_resolve_crash_path');
-  a.leaData('a1', 's_crash_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.movReg('v3', 'rv');
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_crash_cls_exc');
-  a.callVtable('v0', JNI_NEW_GLOBAL_REF, ['v3']);
-  a.movReg('v4', 'rv');
-  a.leaBss('s0', 'g_crash_cls');
-  a.storePtr('s0', 0, 'v4');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'bac_resolve_crash_path');
+  // recPtr = int_entries + idx * intRecSize
+  a.leaData('v1', 'int_entries');
+  a.movImm32('s0', 0);
+  a.label('vi_mul');
+  a.cmp32Jmp('uge', 's0', 'v0', 'vi_mul_done');
+  a.addImm('v1', 'v1', intRecSize);
+  a.addImm('s0', 's0', 1);
+  a.jmp('vi_mul');
+  a.label('vi_mul_done');
+  a.storeFramePtr(232, 'v1');
 
-  a.leaData('a2', 'j_launch_crash');
-  a.leaData('a3', 'j_launch_crash_sig');
-  a.callVtable('v0', JNI_GET_STATIC_METHOD_ID, ['v4', 'a2', 'a3']);
-  a.leaBss('s0', 'g_launch_mid');
-  a.storePtr('s0', 0, 'rv');
+  // Walk CD entries from 0 to cdSize
+  a.movImm32('v2', 0); // cdPos
+  a.loadFrame32('v3', 4); // cdSize
+  a.loadFramePtr('v4', 216); // cdBuf
 
-  a.leaData('a2', 'j_set_trace');
-  a.leaData('a3', 'j_str_v');
-  a.callVtable('v0', JNI_GET_STATIC_METHOD_ID, ['v4', 'a2', 'a3']);
-  a.leaBss('s0', 'g_set_trace_mid');
-  a.storePtr('s0', 0, 'rv');
+  a.label('vi_cd_loop');
+  a.addImm('s0', 'v2', 46);
+  a.cmp32Jmp('ugt', 's0', 'v3', 'vi_missing');
+  a.load32('a0', 'v4', 'v2');
+  a.movImm32('a1', 0x02014b50); // PK\x01\x02
+  a.cmp32Jmp('ne', 'a0', 'a1', 'vi_missing');
 
-  a.label('bac_crash_cls_exc');
-  emitClearExcIfAny('v0');
+  a.addImm('a0', 'v2', 28); a.load16('a0', 'v4', 'a0'); // nameLen
+  a.addImm('a1', 'v2', 30); a.load16('a1', 'v4', 'a1'); // extraLen
+  a.addImm('a2', 'v2', 32); a.load16('a2', 'v4', 'a2'); // commentLen
+  a.addImm('s0', 'v2', 46);
+  a.add32Reg('s0', 's0', 'a0');
+  a.add32Reg('s0', 's0', 'a1');
+  a.add32Reg('s0', 's0', 'a2');
+  a.cmp32Jmp('ugt', 's0', 'v3', 'vi_missing');
+  a.storeFrame32(200, 's0'); // nextCdPos
 
-  // Step 1b: Resolve ctxCls = GetObjectClass(baseCtx), resolve <filesDir>/vg_crash_native.log + check prior signal crash
-  a.label('bac_resolve_crash_path');
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['v2']);
-  a.storeFramePtr(616, 'rv'); // ctxCls (kept until after getClassLoader)
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_done_err');
+  // Compare nameLen & name bytes
+  a.loadFramePtr('v1', 232);
+  a.load32('s1', 'v1', 48); // rec.nameLen
+  a.cmp32Jmp('ne', 'a0', 's1', 'vi_cd_next');
 
-  // g_crash_log_path = baseCtx.getFilesDir().getAbsolutePath() + "/vg_crash_native.log"
-  a.loadFramePtr('a1', 616);
-  a.leaData('a2', 'j_get_files_dir');
-  a.leaData('a3', 'j_get_files_dir_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['a1', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_fd_exc');
-  a.frameAddr('a3', 192);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v2', 'rv', 'a3']);
-  a.movReg('v3', 'rv'); // File obj
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_fd_exc');
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['v3']);
-  a.movReg('v4', 'rv'); // File cls
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'bac_fd_del_file');
-  a.leaData('a2', 'j_get_abs_path');
-  a.leaData('a3', 'j_get_pkg_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v4', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_fd_del_fcls');
-  a.frameAddr('a3', 192);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v3', 'rv', 'a3']);
-  a.storeFramePtr(632, 'rv'); // jstring dirPath
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_fd_del_fcls');
-  a.callVtable('v0', JNI_GET_STRING_UTF_CHARS, ['rv', 0]);
-  a.movReg('s1', 'rv');
-  a.cmpPtrImmJmp('eq', 's1', 0, 'bac_fd_del_jstr');
-  a.leaBss('a0', 'g_crash_log_path');
-  a.leaBss('a1', 'g_crash_log_path');
-  a.addImm('a1', 'a1', 480);
+  a.addReg('a0', 'v4', 'v2');
+  a.addImm('a0', 'a0', 46);
+  a.addImm('a1', 'v1', 52);
   a.movReg('a2', 's1');
-  a.storeFramePtr(624, 's1');
-  a.callLocal('fn_append_cstr', ['a0', 'a1', 'a2']);
-  a.leaBss('a1', 'g_crash_log_path');
-  a.addImm('a1', 'a1', 510);
-  a.leaData('a2', 's_crash_log_suffix');
-  a.callLocal('fn_append_cstr', ['rv', 'a1', 'a2']);
-  a.loadFramePtr('a1', 632);
-  a.loadFramePtr('a2', 624);
-  a.callVtable('v0', JNI_RELEASE_STRING_UTF_CHARS, ['a1', 'a2']);
-  a.label('bac_fd_del_jstr');
-  a.loadFramePtr('a1', 632);
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.label('bac_fd_del_fcls');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v4']);
-  a.label('bac_fd_del_file');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
-  a.label('bac_fd_exc');
-  emitClearExcIfAny('v0');
+  a.callLocal('fn_memcmp_fast', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vi_cd_next');
 
-  // Check if prior POSIX signal left vg_crash_native.log; if so, display & unlink immediately
-  a.leaBss('a0', 'g_crash_log_path');
-  a.load8('s0', 'a0', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'bac_install_sigs');
-  a.callGot('open', ['a0', 0]);
-  a.movReg('v3', 'rv');
-  a.cmp32ImmJmp('lt', 'v3', 0, 'bac_install_sigs');
-  a.callGot('malloc', [4096]);
-  a.movReg('v4', 'rv');
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'bac_ncr_close');
-  a.callGot('read', ['v3', 'v4', 4095]);
-  a.cmpPtrImmJmp('le', 'rv', 0, 'bac_ncr_free');
-  a.movImm32('s0', 0);
-  a.store8('v4', 'rv', 's0');
-  a.callGot('close', ['v3']);
-  a.leaBss('a0', 'g_crash_log_path');
-  a.callGot('unlink', ['a0']);
-  a.callLocal('fn_report_native_crash', ['v0', 'v2', 'v4']);
-  a.callGot('free', ['v4']);
-  a.callGot('_exit', [0]);
-  a.label('bac_ncr_free');
-  a.callGot('free', ['v4']);
-  a.label('bac_ncr_close');
-  a.callGot('close', ['v3']);
-  a.leaBss('a0', 'g_crash_log_path');
-  a.callGot('unlink', ['a0']);
+  // Matched entry name! Verify method, crc32, compSize, rawSize
+  a.loadFramePtr('v1', 232);
+  a.addImm('s0', 'v2', 10); a.load16('a0', 'v4', 's0');
+  a.load32('a1', 'v1', 0); a.cmp32Jmp('ne', 'a0', 'a1', 'vi_mismatch');
+  a.addImm('s0', 'v2', 16); a.load32('a0', 'v4', 's0');
+  a.load32('a1', 'v1', 4); a.cmp32Jmp('ne', 'a0', 'a1', 'vi_mismatch');
+  a.addImm('s0', 'v2', 20); a.load32('a0', 'v4', 's0');
+  a.load32('a1', 'v1', 12); a.cmp32Jmp('ne', 'a0', 'a1', 'vi_mismatch');
+  a.storeFrame32(204, 'a0'); // compSize
+  a.addImm('s0', 'v2', 24); a.load32('a0', 'v4', 's0');
+  a.load32('a1', 'v1', 8); a.cmp32Jmp('ne', 'a0', 'a1', 'vi_mismatch');
 
-  // Install signal handler for main process
-  a.label('bac_install_sigs');
-  a.callLocal('fn_install_signals', []);
+  // Read Local File Header to locate exact payload bytes
+  a.addImm('s0', 'v2', 42); a.load32('v0', 'v4', 's0'); // localOff
+  a.storeFrame32(208, 'v0');
+  a.addImm('s0', 'v0', 30);
+  a.loadFrame32('s1', 8); // cdOff
+  a.cmp32Jmp('ult', 's0', 'v0', 'vi_mismatch');
+  a.cmp32Jmp('ugt', 's0', 's1', 'vi_mismatch');
 
-  // Step 1c: Resolve exact app APK path via baseCtx.getPackageCodePath()
-  a.loadFramePtr('v3', 616);
-  a.leaData('a2', 'j_get_pkg_code');
-  a.leaData('a3', 'j_get_pkg_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_pkgpath_exc');
-  a.frameAddr('a3', 192);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v2', 'rv', 'a3']);
-  a.movReg('v4', 'rv'); // jstring path
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'bac_pkgpath_exc');
-  a.callVtable('v0', JNI_GET_STRING_UTF_CHARS, ['v4', 0]);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_pkgpath_delstr');
-  a.storeFramePtr(632, 'rv');
-  a.leaBss('a0', 'g_apk_path');
-  a.movReg('a1', 'rv');
-  a.movImm32('s1', 0);
-  a.label('bac_cp_pkgp');
-  a.cmp32ImmJmp('uge', 's1', 510, 'bac_cp_pkgp_end');
-  a.load8('s0', 'a1', 's1');
-  a.store8('a0', 's1', 's0');
-  a.cmp32ImmJmp('eq', 's0', 0, 'bac_cp_pkgp_rel');
-  a.addImm('s1', 's1', 1);
-  a.jmp('bac_cp_pkgp');
-  a.label('bac_cp_pkgp_end');
-  a.movImm32('s0', 0);
-  a.store8('a0', 's1', 's0');
-  a.label('bac_cp_pkgp_rel');
-  a.loadFramePtr('a2', 632);
-  a.callVtable('v0', JNI_RELEASE_STRING_UTF_CHARS, ['v4', 'a2']);
-  a.label('bac_pkgpath_delstr');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v4']);
-  a.label('bac_pkgpath_exc');
-  emitClearExcIfAny('v0');
+  a.loadFrame32('a0', 192);
+  a.callGot('lseek', ['a0', 'v0', 0]);
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'vi_mismatch');
+  a.loadFrame32('a0', 192);
+  a.frameAddr('a1', 160);
+  a.movImm32('a2', 30);
+  a.callLocal('fn_read_exact', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vi_mismatch');
 
-  // Step 2: Run anti-tamper & proc/maps audit
-  emitSetStage('st_tamper');
-  a.callLocal('fn_audit_tamper', []);
+  a.frameAddr('a0', 160);
+  a.load32('a1', 'a0', 0);
+  a.movImm32('s0', 0x04034b50); // PK\x03\x04
+  a.cmp32Jmp('ne', 'a1', 's0', 'vi_mismatch');
 
-  if (config.crashOnTamperMode !== 'corrupt-kdf-key') {
-    a.leaBss('s0', 'g_tampered');
-    a.load32('s1', 's0', 0);
-    a.cmp32ImmJmp('eq', 's1', 0, 'bac_cert_chk');
-    if (config.crashOnTamperMode === 'sigsegv-trap') {
-      a.trapNull();
-    } else {
-      a.callGot('_exit', [137]);
-    }
+  a.load16('a1', 'a0', 26); // lfhNameLen
+  a.load16('a2', 'a0', 28); // lfhExtraLen
+  a.loadFrame32('v0', 208);
+  a.addImm('v0', 'v0', 30);
+  a.add32Reg('v0', 'v0', 'a1');
+  a.add32Reg('v0', 'v0', 'a2'); // dataOff
+  a.loadFrame32('v2', 204); // compSize
+  a.add32Reg('s0', 'v0', 'v2');
+  a.cmp32Jmp('ult', 's0', 'v0', 'vi_mismatch');
+  a.loadFrame32('s1', 8); // cdOff
+  a.cmp32Jmp('ugt', 's0', 's1', 'vi_mismatch');
+
+  // Stream compSize bytes through SHA-256
+  a.loadFrame32('a0', 192);
+  a.callGot('lseek', ['a0', 'v0', 0]);
+  a.cmpPtrImmJmp('lt', 'rv', 0, 'vi_mismatch');
+  a.frameAddr('a0', 16);
+  a.callLocal('fn_sha256_init', ['a0']);
+
+  a.label('vi_hash_loop');
+  a.cmp32ImmJmp('eq', 'v2', 0, 'vi_hash_fin');
+  a.movImm32('a2', IO_BUF_SIZE);
+  a.cmp32Jmp('ule', 'a2', 'v2', 'vi_hash_go');
+  a.movReg('a2', 'v2');
+  a.label('vi_hash_go');
+  a.loadFrame32('a0', 192);
+  a.loadFramePtr('a1', 224);
+  a.callGot('read', ['a0', 'a1', 'a2']);
+  a.cmpPtrImmJmp('le', 'rv', 0, 'vi_mismatch');
+  a.subReg('v2', 'v2', 'rv');
+  a.frameAddr('a0', 16);
+  a.loadFramePtr('a1', 224);
+  a.callLocal('fn_sha256_update', ['a0', 'a1', 'rv']);
+  a.jmp('vi_hash_loop');
+
+  a.label('vi_hash_fin');
+  a.frameAddr('a0', 16);
+  a.frameAddr('a1', 128);
+  a.callLocal('fn_sha256_final', ['a0', 'a1']);
+
+  a.frameAddr('a0', 128);
+  a.loadFramePtr('a1', 232);
+  a.addImm('a1', 'a1', 16); // rec.expectedSha256
+  a.movImm32('a2', 32);
+  a.callLocal('fn_memeq_ct', ['a0', 'a1', 'a2']);
+  a.cmp32ImmJmp('eq', 'rv', 0, 'vi_mismatch');
+
+  // Next expected entry
+  a.loadFrame32('s0', 196);
+  a.addImm('s0', 's0', 1);
+  a.storeFrame32(196, 's0');
+  a.jmp('vi_entry_loop');
+
+  a.label('vi_cd_next');
+  a.loadFrame32('v2', 200);
+  a.jmp('vi_cd_loop');
+
+  a.label('vi_ok');
+  a.movImm32('s0', 0); a.storeFrame32(212, 's0'); a.jmp('vi_cleanup');
+  a.label('vi_eocd_fail');
+  a.movImm32('s0', 1); a.storeFrame32(212, 's0'); a.jmp('vi_cleanup');
+  a.label('vi_missing');
+  a.movImm32('s0', 2); a.storeFrame32(212, 's0'); a.jmp('vi_cleanup');
+  a.label('vi_mismatch');
+  a.movImm32('s0', 3); a.storeFrame32(212, 's0'); a.jmp('vi_cleanup');
+
+  a.label('vi_cleanup');
+  for (const slot of [216, 224]) {
+    const lbl = a.newLabel('vi_fr');
+    a.loadFramePtr('a0', slot);
+    a.cmpPtrImmJmp('eq', 'a0', 0, lbl);
+    a.callGot('free', ['a0']);
+    a.label(lbl);
   }
-
-  // Step 3: Resolve active cert SHA-256 hex for KDF binding
-  a.label('bac_cert_chk');
-  a.frameAddr('a0', 112);
-  a.movImm32('a1', 80);
-  a.callLocal('fn_zero_mem', ['a0', 'a1']);
-
-  if (config.antiRepackagingCertBind) {
-    a.frameAddr('a0', 112);
-    a.callLocal('fn_extract_apk_cert_hex', ['a0']);
-    a.cmp32ImmJmp('eq', 'rv', 0, 'bac_cert_fallback');
-    a.frameAddr('a0', 112);
-    a.leaData('a1', 's_expected_cert');
-    a.callLocal('fn_streq', ['a0', 'a1']);
-    a.cmp32ImmJmp('ne', 'rv', 0, 'bac_open_vault');
-    a.leaBss('s0', 'g_tampered');
-    a.load32('s1', 's0', 0);
-    a.movImm32('a0', 8);
-    a.or32Reg('s1', 's1', 'a0');
-    a.store32('s0', 0, 's1');
-    if (config.crashOnTamperMode === 'sigsegv-trap') {
-      a.trapNull();
-    } else if (config.crashOnTamperMode === 'silent-exit') {
-      a.callGot('_exit', [137]);
-    }
-    a.jmp('bac_open_vault');
-
-    a.label('bac_cert_fallback');
-    a.frameAddr('a0', 112);
-    a.leaData('a1', 's_expected_cert');
-    a.movImm32('a2', 64);
-    a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
-  } else {
-    a.frameAddr('a0', 112);
-    a.leaData('a1', 's_open_cert');
-    a.movImm32('a2', 9);
-    a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
-  }
-
-  // Step 4: Load encrypted vault via AAssetManager (with chunked read loop)
-  a.label('bac_open_vault');
-  emitSetStage('st_vault');
-  a.loadFramePtr('a1', 616);
-  a.leaData('a2', 'j_get_assets');
-  a.leaData('a3', 'j_get_assets_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['a1', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_err_vault');
-  a.frameAddr('a3', 192);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v2', 'rv', 'a3']);
-  a.storeFramePtr(600, 'rv'); // assetMgrObj
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_err_vault');
-
-  a.callGot('AAssetManager_fromJava', ['v0', 'rv']);
-  a.movReg('v3', 'rv');
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_del_amgr');
-
-  a.leaData('a1', 's_vault_name');
-  a.callGot('AAssetManager_open', ['v3', 'a1', 3]); // AASSET_MODE_BUFFER = 3
-  a.movReg('v4', 'rv'); // AAsset*
-  a.cmpPtrImmJmp('eq', 'v4', 0, 'bac_del_amgr');
-
-  a.callGot('AAsset_getLength', ['v4']);
-  a.movReg('v3', 'rv'); // vlen
-  a.cmpPtrImmJmp('lt', 'v3', 40, 'bac_close_asset');
-
-  a.callGot('malloc', ['v3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_close_asset');
-  a.leaBss('s0', 'g_vault_ptr'); a.storePtr('s0', 0, 'rv');
-  a.leaBss('s0', 'g_vault_len'); a.storePtr('s0', 0, 'v3');
-
-  // Chunk-safe read loop until vlen bytes or EOF/error
-  a.storeFramePtr(632, 'rv'); // writePtr
-  a.storeFramePtr(624, 'v3'); // remaining
-  a.label('bac_asset_read_loop');
-  a.loadFramePtr('a2', 624);
-  a.cmpPtrImmJmp('le', 'a2', 0, 'bac_close_asset');
-  a.loadFramePtr('a1', 632);
-  a.callGot('AAsset_read', ['v4', 'a1', 'a2']);
-  a.cmp32ImmJmp('le', 'rv', 0, 'bac_close_asset');
-  a.loadFramePtr('s0', 632); a.addReg('s0', 's0', 'rv'); a.storeFramePtr(632, 's0');
-  a.loadFramePtr('s1', 624); a.subReg('s1', 's1', 'rv'); a.storeFramePtr(624, 's1');
-  a.jmp('bac_asset_read_loop');
-
-  a.label('bac_close_asset');
-  a.callGot('AAsset_close', ['v4']);
-
-  a.label('bac_del_amgr');
-  a.loadFramePtr('a1', 600);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'bac_chk_vault');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.label('bac_chk_vault');
-  emitClearExcIfAny('v0');
-
-  a.leaBss('s0', 'g_vault_ptr'); a.loadPtr('v3', 's0', 0);
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_err_vault');
-  a.load32('s0', 'v3', 0);
-  a.leaData('s1', 's_magic4'); a.load32('s1', 's1', 0);
-  a.cmp32Jmp('ne', 's0', 's1', 'bac_err_magic');
-
-  // Step 5: Derive 32-byte key via SHA-256(certHex + kdfTail + hdr.cert_salt[16])
-  a.frameAddr('a0', 112);
-  a.callLocal('fn_strlen', ['a0']);
-  a.movReg('v4', 'rv');
-  a.addImm('a0', 'v4', kdfTailLen + 16);
-  a.callGot('malloc', ['a0']);
-  a.storeFramePtr(624, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_done_ctxcls');
-
-  a.frameAddr('a1', 112);
-  a.callLocal('fn_memcpy', ['rv', 'a1', 'v4']);
-  a.loadFramePtr('a0', 624); a.addReg('a0', 'a0', 'v4');
-  a.leaData('a1', 's_kdf_tail');
-  a.movImm32('a2', kdfTailLen);
-  a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
-  a.loadFramePtr('a0', 624); a.addReg('a0', 'a0', 'v4'); a.addImm('a0', 'a0', kdfTailLen);
-  a.addImm('a1', 'v3', 16);
-  a.movImm32('a2', 16);
-  a.callLocal('fn_memcpy', ['a0', 'a1', 'a2']);
-
-  a.loadFramePtr('a0', 624);
-  a.addImm('a1', 'v4', kdfTailLen + 16);
-  a.leaBss('a2', 'g_derived_key');
-  a.callLocal('fn_sha256', ['a0', 'a1', 'a2']);
-
-  a.loadFramePtr('a0', 624);
-  a.addImm('a1', 'v4', kdfTailLen + 16);
-  a.callLocal('fn_zero_mem', ['a0', 'a1']);
-  a.loadFramePtr('a0', 624);
-  a.callGot('free', ['a0']);
-
-  a.leaBss('s0', 'g_tampered'); a.load32('s1', 's0', 0);
-  a.cmp32ImmJmp('eq', 's1', 0, 'bac_get_cl');
-  a.leaBss('s0', 'g_derived_key');
-  a.load8('s1', 's0', 0);
-  a.movImm32('a0', 0xa5);
-  a.xor32Reg('s1', 's1', 'a0');
-  a.store8('s0', 0, 's1');
-
-  // Step 6: Get activeLoader = baseCtx.getClassLoader()
-  a.label('bac_get_cl');
-  a.loadFramePtr('a1', 616); // ctxCls
-  a.leaData('a2', 'j_get_cl');
-  a.leaData('a3', 'j_get_cl_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['a1', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_done_ctxcls');
-  a.frameAddr('a3', 192);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v2', 'rv', 'a3']);
-  a.storeFramePtr(504, 'rv'); // activeLoader
-  a.loadFramePtr('a1', 616);
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.movImm32('s0', 0);
-  a.storeFramePtr(616, 's0');
-  a.loadFramePtr('s0', 504);
-  a.cmpPtrImmJmp('eq', 's0', 0, 'bac_done_err');
-
-  // Step 7: Decrypt & inflate packed DEX payloads if present -> InMemoryDexClassLoader
-  emitSetStage('st_dex');
-  a.leaBss('s0', 'g_vault_ptr'); a.loadPtr('v3', 's0', 0);
-  a.leaBss('s0', 'g_vault_len'); a.loadPtr('v4', 's0', 0);
-  a.load32('s0', 'v3', 32); // encrypted_dex_total_len
-  a.load32('s1', 'v3', 36); // encrypted_dex_count
-  a.cmp32ImmJmp('eq', 's0', 0, 'bac_register');
-  a.cmp32ImmJmp('eq', 's1', 0, 'bac_register');
-  a.cmpPtrJmp('ugt', 's0', 'v4', 'bac_register');
-
-  a.storeFramePtr(520, 's1'); // dexCount
-  a.subReg('s1', 'v4', 's0');
-  a.storeFramePtr(528, 's1'); // cursor
-  a.load32('s0', 'v3', 8); // security_flags
-  a.shr32Imm('s0', 's0', 9);
-  a.and32Imm('s0', 's0', 1);
-  a.storeFramePtr(536, 's0'); // isCompressed
-  a.movImm32('s0', 0);
-  a.storeFramePtr(552, 's0'); // bb0 = null
-
-  // Create ByteBuffer[] array
-  a.leaData('a1', 'j_bb_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.movReg('v1', 'rv'); // bbCls
-  a.cmpPtrImmJmp('eq', 'v1', 0, 'bac_err_dex');
-  a.loadFramePtr('a1', 520);
-  a.callVtable('v0', JNI_NEW_OBJECT_ARRAY, ['a1', 'v1', 0]);
-  a.storeFramePtr(512, 'rv'); // bbArr
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v1']);
-  a.loadFramePtr('s0', 512);
-  a.cmpPtrImmJmp('eq', 's0', 0, 'bac_err_dex');
-
-  a.movImm32('s0', 0);
-  a.storeFramePtr(544, 's0'); // dexIdx = 0
-
-  a.label('bac_dex_loop');
-  a.loadFramePtr('v1', 544);
-  a.loadFramePtr('s0', 520);
-  a.cmp32Jmp('uge', 'v1', 's0', 'bac_dex_done');
-
-  a.loadFramePtr('v2', 528);
-  a.leaBss('s0', 'g_vault_ptr'); a.loadPtr('v3', 's0', 0);
-  a.leaBss('s0', 'g_vault_len'); a.loadPtr('v4', 's0', 0);
-  a.addImm('s0', 'v2', 28);
-  a.cmpPtrJmp('ugt', 's0', 'v4', 'bac_err_dex');
-
-  a.addReg('v3', 'v3', 'v2'); // entry ptr
-  a.load32('s0', 'v3', 0); a.storeFramePtr(560, 's0'); // origLen
-  a.load32('s0', 'v3', 4); a.storeFramePtr(568, 's0'); // compLen
-  a.load32('s0', 'v3', 24); a.storeFramePtr(576, 's0'); // cipherLen
-
-  a.addImm('s1', 'v2', 28);
-  a.addReg('s1', 's1', 's0');
-  a.storeFramePtr(528, 's1');
-  a.cmpPtrJmp('ugt', 's1', 'v4', 'bac_err_dex');
-  a.cmp32ImmJmp('ule', 's0', 16, 'bac_err_dex');
-
-  a.loadFramePtr('a0', 568);
-  a.callGot('malloc', ['a0']);
-  a.storeFramePtr(584, 'rv'); // decCompPtr
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_err_dex');
-
-  a.addImm('a0', 'v3', 28);
-  a.loadFramePtr('a2', 568);
-  a.addImm('a3', 'v3', 8);
-  a.callLocal('fn_arx256_xor', ['a0', 'rv', 'a2', 'a3']);
-
-  a.loadFramePtr('s0', 536);
-  a.cmp32ImmJmp('eq', 's0', 0, 'bac_dex_uncomp');
-  a.loadFramePtr('v3', 560);
-  a.loadFramePtr('v4', 568);
-  a.cmp32Jmp('eq', 'v3', 'v4', 'bac_dex_uncomp');
-
-  a.callGot('malloc', ['v3']);
-  a.storeFramePtr(592, 'rv'); // persistent plainDexPtr (must NOT be freed while DirectByteBuffer backs ART DexFile!)
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_err_dex');
-
-  a.frameAddr('a0', 0);
-  a.movImm32('a1', Z_STREAM_SIZE);
-  a.callLocal('fn_zero_mem', ['a0', 'a1']);
-
-  a.frameAddr('v2', 0);
-  a.loadFramePtr('s0', 584); a.storePtr('v2', Z_NEXT_IN_OFF, 's0');
-  a.loadFramePtr('s0', 568); a.store32('v2', Z_AVAIL_IN_OFF, 's0');
-  a.loadFramePtr('s0', 592); a.storePtr('v2', Z_NEXT_OUT_OFF, 's0');
-  a.loadFramePtr('s0', 560); a.store32('v2', Z_AVAIL_OUT_OFF, 's0');
-
-  a.leaData('a2', 's_zlib_ver');
-  a.callGot('inflateInit2_', ['v2', -15, 'a2', Z_STREAM_SIZE]);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'bac_inflate_cleanup');
-  a.callGot('inflate', ['v2', 4]); // Z_FINISH = 4
-  a.callGot('inflateEnd', ['v2']);
-
-  a.label('bac_inflate_cleanup');
-  a.loadFramePtr('a0', 584);
-  a.loadFramePtr('a1', 568);
-  a.callLocal('fn_zero_mem', ['a0', 'a1']);
-  a.loadFramePtr('a0', 584);
-  a.callGot('free', ['a0']);
-  a.jmp('bac_dex_push');
-
-  a.label('bac_dex_uncomp');
-  a.loadFramePtr('s0', 584);
-  a.storeFramePtr(592, 's0');
-
-  a.label('bac_dex_push');
-  // Verify decrypted header magic is "dex\n" (0x0a786564) before loading into ART
-  a.loadFramePtr('v3', 592);
-  a.loadFramePtr('v4', 560);
-  a.cmp32ImmJmp('lt', 'v4', 112, 'bac_err_dex');
-  a.load32('s0', 'v3', 0);
-  a.movImm32('s1', 0x0a786564);
-  a.cmp32Jmp('ne', 's0', 's1', 'bac_err_dex');
-
-  // directBb = env->NewDirectByteBuffer(plainDexPtr, origLen)
-  a.callNewDirectByteBuffer('v0', 'v3', 'v4');
-  a.movReg('v3', 'rv');
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_err_dex');
-  a.loadFramePtr('a1', 512); // bbArr
-  a.loadFramePtr('a2', 544); // dexIdx
-  a.callVtable('v0', JNI_SET_OBJECT_ARRAY_ELEMENT, ['a1', 'a2', 'v3']);
-
-  // Keep local ref to bbArr[0] for API 26 single-ByteBuffer constructor fallback
-  a.loadFramePtr('s0', 544);
-  a.cmp32ImmJmp('ne', 's0', 0, 'bac_del_bb');
-  a.storeFramePtr(552, 'v3');
-  a.jmp('bac_next_dex');
-  a.label('bac_del_bb');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
-
-  a.label('bac_next_dex');
-  a.loadFramePtr('v1', 544);
-  a.addImm('v1', 'v1', 1);
-  a.storeFramePtr(544, 'v1');
-  a.jmp('bac_dex_loop');
-
-  a.label('bac_dex_done');
-  emitSetStage('st_cl');
-  a.loadFramePtr('v4', 504); // activeLoader (PathClassLoader — preserves nativeLibraryDirectories!)
-  a.movImm32('s0', 0);
-  a.storeFramePtr(608, 's0'); // memLoader = null
-
-  a.leaData('a1', 'j_im_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.movReg('v3', 'rv'); // imCls
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_err_im');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'bac_err_im');
-
-  // Try API 27+ InMemoryDexClassLoader(ByteBuffer[], activeLoader)
-  a.leaData('a2', 'j_init');
-  a.leaData('a3', 'j_im_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_try_im1');
-  a.movImm32('s0', 0);
-  a.frameAddr('a3', 192);
-  a.store32('a3', 4, 's0');
-  a.store32('a3', 12, 's0');
-  a.loadFramePtr('s0', 512); a.storePtr('a3', 0, 's0');
-  a.storePtr('a3', 8, 'v4');
-  a.callVtable('v0', JNI_NEW_OBJECT_A, ['v3', 'rv', 'a3']);
-  a.storeFramePtr(608, 'rv');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'bac_try_im1');
-  a.loadFramePtr('s0', 608);
-  a.cmpPtrImmJmp('ne', 's0', 0, 'bac_im_ready');
-
-  // Fallback for Android 8.0 API 26: InMemoryDexClassLoader(ByteBuffer, activeLoader)
-  a.label('bac_try_im1');
-  emitClearExcIfAny('v0');
-  a.loadFramePtr('s0', 552);
-  a.cmpPtrImmJmp('eq', 's0', 0, 'bac_err_im');
-  a.leaData('a2', 'j_init');
-  a.leaData('a3', 'j_im_sig1');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v3', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'bac_err_im');
-  a.movImm32('s0', 0);
-  a.frameAddr('a3', 192);
-  a.store32('a3', 4, 's0');
-  a.store32('a3', 12, 's0');
-  a.loadFramePtr('s0', 552); a.storePtr('a3', 0, 's0');
-  a.storePtr('a3', 8, 'v4');
-  a.callVtable('v0', JNI_NEW_OBJECT_A, ['v3', 'rv', 'a3']);
-  a.storeFramePtr(608, 'rv');
-  a.callVtable('v0', JNI_EXCEPTION_CHECK, []);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'bac_err_im');
-  a.loadFramePtr('s0', 608);
-  a.cmpPtrImmJmp('eq', 's0', 0, 'bac_err_im');
-
-  a.label('bac_im_ready');
-  // Prefer merging memLoader.pathList.dexElements into activeLoader (keeps all app .so libs intact!)
-  a.loadFramePtr('a1', 504); // activeLoader
-  a.loadFramePtr('a2', 608); // memLoader
-  a.callLocal('fn_merge_dex_elements', ['v0', 'a1', 'a2']);
-  a.cmp32ImmJmp('eq', 'rv', 0, 'bac_fallback_install_cl');
-
-  // Merged cleanly — discard memLoader wrapper and keep activeLoader
-  a.loadFramePtr('a1', 608);
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.jmp('bac_im_cleanup');
-
-  // Fallback: replace LoadedApk.mClassLoader = memLoader (whose parent IS activeLoader)
-  a.label('bac_fallback_install_cl');
-  a.loadFramePtr('a1', 496);
-  a.loadFramePtr('a2', 608);
-  a.callLocal('fn_install_classloader', ['v0', 'a1', 'a2']);
-  a.loadFramePtr('a1', 504);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'bac_swap_ldr');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.label('bac_swap_ldr');
-  a.loadFramePtr('s0', 608);
-  a.storeFramePtr(504, 's0');
-
-  a.label('bac_im_cleanup');
-  emitClearExcIfAny('v0');
-  a.cmpPtrImmJmp('eq', 'v3', 0, 'bac_del_bb0');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v3']);
-  a.label('bac_del_bb0');
-  a.loadFramePtr('a1', 552);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'bac_del_bbarr');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.label('bac_del_bbarr');
-  a.loadFramePtr('a1', 512);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'bac_register');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-
-  // Step 8: Bind protected ACC_NATIVE methods via RegisterNatives, scrub headers (WITHOUT freeing plainDexPtr!)
-  a.label('bac_register');
-  emitSetStage('st_reg');
-  a.loadFramePtr('a1', 504);
-  a.callLocal('fn_register_protected_methods', ['v0', 'a1']);
-  a.callLocal('fn_scrub_dex_headers', []);
-
-  a.loadFramePtr('a1', 504);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'bac_ret');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.jmp('bac_ret');
-
-  // --- Boot failure Crash Catcher paths ---
-  a.label('bac_err_vault');
-  a.leaData('a2', 'err_no_vault');
-  a.jmp('bac_report_fatal');
-  a.label('bac_err_magic');
-  a.leaData('a2', 'err_bad_magic');
-  a.jmp('bac_report_fatal');
-  a.label('bac_err_dex');
-  a.leaData('a2', 'err_bad_dex');
-  a.jmp('bac_report_fatal');
-  a.label('bac_err_im');
-  a.leaData('a2', 'err_no_im');
-
-  a.label('bac_report_fatal');
-  a.loadFramePtr('a1', 496);
-  a.callLocal('fn_report_native_crash', ['v0', 'a1', 'a2']);
-
-  a.label('bac_done_ctxcls');
-  a.loadFramePtr('a1', 616);
-  a.cmpPtrImmJmp('eq', 'a1', 0, 'bac_done_err');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-
-  a.label('bac_done_err');
-  emitClearExcIfAny('v0');
-  a.label('bac_ret');
+  a.loadFrame32('a0', 192);
+  a.callGot('close', ['a0']);
+  a.loadFrame32('rv', 212);
   a.ret();
 
-  // --- 16. BootstrapApplication.onCreate() native entrypoint ---
-  // Stack: 0..15 jvalue[2], 16..79 locals (16: shellCls, 24: cl, 32: baseCtx, 40: realCls, 48: instance, 56: appBaseCls)
-  a.fnBegin('bootstrap_onCreate', 96);
-  a.movReg('v0', 'a0'); // env
-  a.movReg('v1', 'a1'); // thiz (shellApp)
-
-  // Call super.onCreate() on android/app/Application FIRST
-  a.leaData('a1', 'j_app_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.movReg('v2', 'rv');
-  a.cmpPtrImmJmp('eq', 'v2', 0, 'boc_sup_exc');
-  a.leaData('a2', 'j_oncreate');
-  a.leaData('a3', 'j_v_v');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['v2', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_sup_exc');
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_CALL_NONVIRTUAL_VOID_METHOD_A, ['v1', 'v2', 'rv', 'a3']);
-  a.label('boc_sup_exc');
-  emitClearExcIfAny('v0');
-  a.cmpPtrImmJmp('eq', 'v2', 0, 'boc_chk_flags');
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v2']);
-
-  // Skip original Application if inside :vg_crash OR if native boot failed (exit cleanly so :vg_crash UI shows)
-  a.label('boc_chk_flags');
-  a.leaBss('s0', 'g_is_crash_proc');
-  a.load32('s1', 's0', 0);
-  a.cmp32ImmJmp('ne', 's1', 0, 'boc_ret');
-
-  a.leaBss('s0', 'g_boot_failed');
-  a.load32('s1', 's0', 0);
-  a.cmp32ImmJmp('eq', 's1', 0, 'boc_chk_orig');
-  a.callGot('_exit', [0]);
-
-  a.label('boc_chk_orig');
-  emitSetStage('st_orig');
-  a.leaData('a0', 's_orig_app');
-  a.load8('s0', 'a0', 0);
-  a.cmp32ImmJmp('eq', 's0', 0, 'boc_ret');
-  a.leaData('a1', 's_app_def');
-  a.callLocal('fn_streq', ['a0', 'a1']);
-  a.cmp32ImmJmp('ne', 'rv', 0, 'boc_ret');
-
-  // Instantiate & delegate to real original Application class
-  a.callVtable('v0', JNI_GET_OBJECT_CLASS, ['v1']);
-  a.storeFramePtr(16, 'rv'); // shellCls
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_cleanup_clear');
-  a.leaData('a2', 'j_get_cl');
-  a.leaData('a3', 'j_get_cl_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['rv', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_cleanup_clear');
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v1', 'rv', 'a3']);
-  a.storeFramePtr(24, 'rv'); // cl
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_cleanup_clear');
-
-  a.loadFramePtr('a1', 16);
-  a.leaData('a2', 'j_get_base');
-  a.leaData('a3', 'j_get_base_sig');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['a1', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_cleanup_clear');
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_CALL_OBJECT_METHOD_A, ['v1', 'rv', 'a3']);
-  a.storeFramePtr(32, 'rv'); // baseCtx
-  a.loadFramePtr('a1', 16);
-  a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-  a.movImm32('s0', 0);
-  a.storeFramePtr(16, 's0');
-
-  a.loadFramePtr('a1', 24);
-  a.leaData('a2', 's_orig_app');
-  a.callLocal('fn_load_class', ['v0', 'a1', 'a2']);
-  a.storeFramePtr(40, 'rv'); // realCls
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_err_orig');
-
-  a.leaData('a2', 'j_init');
-  a.leaData('a3', 'j_v_v');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['rv', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_err_orig');
-  a.loadFramePtr('a1', 40);
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_NEW_OBJECT_A, ['a1', 'rv', 'a3']);
-  a.storeFramePtr(48, 'rv'); // instance
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_err_orig');
-
-  a.callVtable('v0', JNI_NEW_GLOBAL_REF, ['rv']);
-  a.leaBss('s0', 'g_real_app_ref');
-  a.storePtr('s0', 0, 'rv');
-  a.movReg('v3', 'rv'); // global ref
-
-  // realApp.attach(baseCtx)
-  a.leaData('a1', 'j_app_cls');
-  a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
-  a.storeFramePtr(56, 'rv');
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_real_oc');
-  a.leaData('a2', 'j_attach');
-  a.leaData('a3', 'j_ctx_v');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['rv', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_real_oc');
-  a.movImm32('s0', 0);
-  a.frameAddr('a3', 0);
-  a.store32('a3', 4, 's0');
-  a.loadFramePtr('s0', 32);
-  a.storePtr('a3', 0, 's0');
-  a.callVtable('v0', JNI_CALL_VOID_METHOD_A, ['v3', 'rv', 'a3']);
-  emitClearExcIfAny('v0');
-
-  a.label('boc_real_oc');
-  a.loadFramePtr('a1', 40);
-  a.leaData('a2', 'j_oncreate');
-  a.leaData('a3', 'j_v_v');
-  a.callVtable('v0', JNI_GET_METHOD_ID, ['a1', 'a2', 'a3']);
-  a.cmpPtrImmJmp('eq', 'rv', 0, 'boc_cleanup_clear');
-  a.frameAddr('a3', 0);
-  a.callVtable('v0', JNI_CALL_VOID_METHOD_A, ['v3', 'rv', 'a3']);
-  // Do NOT clear pending exception from origApp.onCreate() so UncaughtExceptionHandler captures & displays it!
-  a.jmp('boc_cleanup_keep_exc');
-
-  a.label('boc_err_orig');
-  a.leaData('a2', 'err_orig_app');
-  a.loadFramePtr('a1', 32);
-  a.callLocal('fn_report_native_crash', ['v0', 'a1', 'a2']);
-
-  a.label('boc_cleanup_clear');
-  emitClearExcIfAny('v0');
-
-  a.label('boc_cleanup_keep_exc');
-  for (const slot of [56, 48, 40, 32, 24, 16]) {
-    const nxt = a.newLabel('boc_d');
-    a.loadFramePtr('a1', slot);
-    a.cmpPtrImmJmp('eq', 'a1', 0, nxt);
-    a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['a1']);
-    a.label(nxt);
-  }
-  a.label('boc_ret');
+  a.label('vi_open_fail');
+  a.movImm32('rv', 1);
   a.ret();
 
-  // --- 17. Exported JNI_OnLoad(JavaVM* vm, void* reserved) -> jint ---
-  // Stack: 0..47 JNINativeMethod[2] (2 * 3 * P), 48..55 envOut, 56..63 vm, 64..71 bootCls
-  a.fnBegin('JNI_OnLoad', 80);
-  a.movReg('v0', 'a0'); // vm
+  // --- 11. Register All Native Protected Methods from .rodata ---
+  // fn_register_protected_methods(env)
+  a.fnBegin('fn_register_protected_methods', Math.max(48, 3 * P + 32));
+  a.movReg('v0', 'a0');
+  for (let i = 0; i < methodMetas.length; i++) {
+    const m = methodMetas[i];
+    const skipLbl = a.newLabel('reg_skip');
+    a.leaData('a1', m.clsLabel);
+    a.callVtable('v0', JNI_FIND_CLASS, ['a1']);
+    a.movReg('v1', 'rv');
+    a.cmpPtrImmJmp('eq', 'v1', 0, skipLbl);
+
+    a.frameAddr('v2', 0);
+    a.leaData('s0', m.nameLabel); a.storePtr('v2', 0 * P, 's0');
+    a.leaData('s0', m.sigLabel);  a.storePtr('v2', 1 * P, 's0');
+    a.leaCode('s0', `tramp_${i}`); a.storePtr('v2', 2 * P, 's0');
+    a.callVtable('v0', JNI_REGISTER_NATIVES, ['v1', 'v2', 1]);
+    a.callVtable('v0', JNI_DELETE_LOCAL_REF, ['v1']);
+    a.label(skipLbl);
+    emitClearExcIfAny('v0');
+  }
+  a.ret();
+
+  // --- 12. Exported JNI_OnLoad(JavaVM* vm, void* reserved) -> jint ---
+  // Frame: 0..15 jvalue[2], 16 atCls, 24 appObj, 32 appCls, 40 tmpStr, 48 utfPtr, 56 envPtr
+  a.fnBegin('JNI_OnLoad', 96);
+  a.movReg('v0', 'a0');
   a.leaBss('s0', 'g_jvm');
   a.storePtr('s0', 0, 'v0');
-  a.frameAddr('a1', 48); // &envOut
   a.movImm32('s0', 0);
-  a.storePtr('a1', 0, 's0');
+  for (const slot of [16, 24, 32, 40, 48, 56]) {
+    a.storeFramePtr(slot, 's0');
+  }
+  a.frameAddr('a1', 56);
   a.movImm32('a2', JNI_VERSION_1_6);
   a.callVtable('v0', JVM_GET_ENV, ['a1', 'a2']);
   a.cmp32ImmJmp('ne', 'rv', 0, 'jon_err');
-  a.loadFramePtr('v1', 48); // env
+  a.loadFramePtr('v1', 56);
   a.cmpPtrImmJmp('eq', 'v1', 0, 'jon_err');
 
-  a.leaData('a1', 's_boot_cls');
-  a.callVtable('v1', JNI_FIND_CLASS, ['a1']);
-  a.movReg('v2', 'rv'); // bootCls
-  a.cmpPtrImmJmp('eq', 'v2', 0, 'jon_err_exc');
+  const needsContextChecks =
+    config.enablePackageNameVerification ||
+    config.enableNativeSignatureVerification ||
+    config.enableNativeIntegrityVerification;
 
-  a.frameAddr('v3', 0); // methods[2]
-  a.leaData('s0', 'j_attach_ctx'); a.storePtr('v3', 0 * P, 's0');
-  a.leaData('s0', 'j_ctx_v');      a.storePtr('v3', 1 * P, 's0');
-  a.leaCode('s0', 'bootstrap_attachBaseContext'); a.storePtr('v3', 2 * P, 's0');
+  if (needsContextChecks) {
+    // Obtain current Application via ActivityThread.currentApplication()
+    a.leaData('a1', 'j_act_thread_cls');
+    a.callVtable('v1', JNI_FIND_CLASS, ['a1']);
+    a.storeFramePtr(16, 'rv');
+    a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_skip_checks');
+    a.leaData('a2', 'j_curr_app');
+    a.leaData('a3', 'j_curr_app_sig');
+    a.callVtable('v1', JNI_GET_STATIC_METHOD_ID, ['rv', 'a2', 'a3']);
+    a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_skip_checks');
+    a.loadFramePtr('a1', 16);
+    a.frameAddr('a3', 0);
+    a.callVtable('v1', JNI_CALL_STATIC_OBJECT_METHOD_A, ['a1', 'rv', 'a3']);
+    a.storeFramePtr(24, 'rv');
+    a.callVtable('v1', JNI_EXCEPTION_CHECK, []);
+    a.cmp32ImmJmp('ne', 'rv', 0, 'jon_skip_checks');
+    a.loadFramePtr('v2', 24);
+    a.cmpPtrImmJmp('eq', 'v2', 0, 'jon_skip_checks');
 
-  a.leaData('s0', 'j_oncreate');   a.storePtr('v3', 3 * P, 's0');
-  a.leaData('s0', 'j_v_v');        a.storePtr('v3', 4 * P, 's0');
-  a.leaCode('s0', 'bootstrap_onCreate'); a.storePtr('v3', 5 * P, 's0');
+    // Get Application class
+    a.callVtable('v1', JNI_GET_OBJECT_CLASS, ['v2']);
+    a.storeFramePtr(32, 'rv');
+    a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_skip_checks');
 
-  a.callVtable('v1', JNI_REGISTER_NATIVES, ['v2', 'v3', 2]);
-  a.movReg('v4', 'rv');
-  a.callVtable('v1', JNI_DELETE_LOCAL_REF, ['v2']);
-  a.cmp32ImmJmp('lt', 'v4', 0, 'jon_err_exc');
+    // 1. Verify package name (if enabled)
+    if (config.enablePackageNameVerification) {
+      a.loadFramePtr('a1', 32);
+      a.leaData('a2', 'j_get_pkg_name');
+      a.leaData('a3', 'j_get_str_sig');
+      a.callVtable('v1', JNI_GET_METHOD_ID, ['a1', 'a2', 'a3']);
+      a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_pkg_fail');
+      a.loadFramePtr('a1', 24);
+      a.frameAddr('a3', 0);
+      a.callVtable('v1', JNI_CALL_OBJECT_METHOD_A, ['a1', 'rv', 'a3']);
+      a.storeFramePtr(40, 'rv');
+      a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_pkg_fail');
+      a.callVtable('v1', JNI_GET_STRING_UTF_CHARS, ['rv', 0]);
+      a.storeFramePtr(48, 'rv');
+      a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_pkg_fail');
+      a.leaData('a1', 's_expected_pkg');
+      a.callLocal('fn_streq', ['rv', 'a1']);
+      a.movReg('v3', 'rv');
+      a.loadFramePtr('a1', 40);
+      a.loadFramePtr('a2', 48);
+      a.callVtable('v1', JNI_RELEASE_STRING_UTF_CHARS, ['a1', 'a2']);
+      a.loadFramePtr('a1', 40);
+      a.callVtable('v1', JNI_DELETE_LOCAL_REF, ['a1']);
+      a.movImm32('s0', 0);
+      a.storeFramePtr(40, 's0');
+      a.storeFramePtr(48, 's0');
+      a.cmp32ImmJmp('ne', 'v3', 0, 'jon_pkg_ok');
+      a.label('jon_pkg_fail');
+      emitClearExcIfAny('v1');
+      emitTamperFail();
+      a.label('jon_pkg_ok');
+    }
+
+    // 2. Resolve g_apk_path = app.getPackageCodePath() if sig or integrity verification is enabled
+    if (config.enableNativeSignatureVerification || config.enableNativeIntegrityVerification) {
+      a.leaBss('a0', 'g_apk_path');
+      a.movImm32('a1', 512);
+      a.callLocal('fn_zero_mem', ['a0', 'a1']);
+      a.loadFramePtr('a1', 32);
+      a.leaData('a2', 'j_get_pkg_code_path');
+      a.leaData('a3', 'j_get_str_sig');
+      a.callVtable('v1', JNI_GET_METHOD_ID, ['a1', 'a2', 'a3']);
+      a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_apk_err');
+      a.loadFramePtr('a1', 24);
+      a.frameAddr('a3', 0);
+      a.callVtable('v1', JNI_CALL_OBJECT_METHOD_A, ['a1', 'rv', 'a3']);
+      a.storeFramePtr(40, 'rv');
+      a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_apk_err');
+      a.callVtable('v1', JNI_GET_STRING_UTF_CHARS, ['rv', 0]);
+      a.storeFramePtr(48, 'rv');
+      a.cmpPtrImmJmp('eq', 'rv', 0, 'jon_apk_err');
+      a.leaBss('a0', 'g_apk_path');
+      a.loadFramePtr('a2', 48);
+      a.callLocal('fn_copy_cstr', ['a0', 512, 'a2']);
+      a.loadFramePtr('a1', 40);
+      a.loadFramePtr('a2', 48);
+      a.callVtable('v1', JNI_RELEASE_STRING_UTF_CHARS, ['a1', 'a2']);
+      a.loadFramePtr('a1', 40);
+      a.callVtable('v1', JNI_DELETE_LOCAL_REF, ['a1']);
+      a.movImm32('s0', 0);
+      a.storeFramePtr(40, 's0');
+      a.storeFramePtr(48, 's0');
+      a.jmp('jon_have_apk');
+      a.label('jon_apk_err');
+      emitClearExcIfAny('v1');
+      emitTamperFail();
+      a.label('jon_have_apk');
+    }
+
+    // 3. Real native APK Signature Scheme v2 verification
+    if (config.enableNativeSignatureVerification) {
+      a.leaBss('a0', 'g_apk_path');
+      a.callLocal('fn_verify_apk_signature', ['a0']);
+      a.cmp32ImmJmp('eq', 'rv', 0, 'jon_sig_ok');
+      emitTamperFail();
+      a.label('jon_sig_ok');
+    }
+
+    // 4. Real native APK Central Directory entry integrity verification
+    if (config.enableNativeIntegrityVerification) {
+      a.leaBss('a0', 'g_apk_path');
+      a.callLocal('fn_verify_apk_integrity', ['a0']);
+      a.cmp32ImmJmp('eq', 'rv', 0, 'jon_int_ok');
+      emitTamperFail();
+      a.label('jon_int_ok');
+    }
+
+    a.label('jon_skip_checks');
+    emitClearExcIfAny('v1');
+    for (const slot of [32, 24, 16]) {
+      const nxt = a.newLabel('jon_d');
+      a.loadFramePtr('a1', slot);
+      a.cmpPtrImmJmp('eq', 'a1', 0, nxt);
+      a.callVtable('v1', JNI_DELETE_LOCAL_REF, ['a1']);
+      a.label(nxt);
+    }
+  }
+
+  // 5. Register all embedded protected methods directly via RegisterNatives
+  if (methodMetas.length > 0) {
+    a.callLocal('fn_register_protected_methods', ['v1']);
+  }
 
   a.movImm32('rv', JNI_VERSION_1_6);
   a.ret();
 
-  a.label('jon_err_exc');
-  emitClearExcIfAny('v1');
   a.label('jon_err');
   a.movImm32('rv', -1);
   a.ret();
 
-  return a.linkSharedObject(cleanLib, 'JNI_OnLoad');
+  return a.linkSharedObject(cleanLib, 'JNI_OnLoad', ['libc.so']);
 }
